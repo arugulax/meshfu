@@ -1,0 +1,80 @@
+<script lang="ts">
+  // The TAK stress test plugin's pane: pretend devices connect to a TAK server and report positions; MeshFu times
+  // what comes back through the server. Administrators only.
+  import { onMount, onDestroy } from 'svelte'
+  import { app, attempt, say, clock } from '../lib/state.svelte'
+  import { api } from '../lib/api'
+
+  const admin = $derived(app.me.role === 'admin')
+  let v = $state<any>(null), host = $state(''), port = $state(8089), tls = $state(true), clients = $state(25), perMinute = $state(30), seconds = $state(30), servers = $state<any[]>([])
+  let timer: ReturnType<typeof setInterval>
+  async function load() { v = (await api('/api/takstress').catch(() => null)) || v }
+  onMount(async () => {
+    await load()
+    if (v?.account.host) { host = v.account.host; port = v.account.port || 8089 }
+    for (const base of ['takadmin', 'otsadmin', 'ftsadmin']) { const got = await api('/api/' + base).catch(() => null); if (got) servers = [...servers, ...got.servers] }
+    timer = setInterval(() => { if (v?.running?.state === 'running' || v?.running?.state === 'stopping') load() }, 1000)
+  })
+  onDestroy(() => clearInterval(timer))
+  const pick = (s: any) => { host = s.host; port = s.stream_port; tls = !(s.kind === 'freetakserver' && s.stream_port % 10 === 7) }
+  async function start() {
+    if (!confirm(`Start ${clients} pretend devices on ${host}? People connected to that server will see them on their maps (LT-001 and so on) until about half a minute after the test.`)) return
+    const out = await attempt(() => api('/api/takstress', 'POST', { host, port, tls, clients, per_minute: perMinute, seconds }))
+    if (out) v = out
+  }
+  const r = $derived(v?.running?.state === 'running' || v?.running?.state === 'stopping' ? v.running : v?.last)
+  const live = $derived(v?.running?.state === 'running' || v?.running?.state === 'stopping')
+  const peak = $derived(Math.max(1, ...(r?.timeline || []).map((t: number[]) => Math.max(t[1], t[2]))))
+</script>
+
+<div class="page">
+  <h2>TAK stress test</h2>
+  {#if !admin}<p class="soft">Only administrators run the stress test.</p>
+  {:else if !v}<p class="soft">Loading…</p>
+  {:else}
+    <div class="card">
+      <p class="small">Pretend devices connect to the server and each reports a position at the pace you set. One more connection listens and times every report that comes back. The devices are real traffic on that server: people connected to it see them (LT-001, LT-002…) until about half a minute after the test.</p>
+      {#if servers.length}<div class="row wrap small">Servers on this machine: {#each servers as s}<button class="mini" onclick={() => pick(s)}>{s.name}</button>{/each}</div>{/if}
+      <div class="row wrap" style="margin-top:0.5em">
+        <label class="row" style="margin:0">Server <input bind:value={host} style="width:13em" placeholder="192.168.1.10" translate="no" /></label>
+        <label class="row" style="margin:0">Stream port <input type="number" bind:value={port} style="width:6.5em" /></label>
+        <label class="row" style="margin:0"><input type="checkbox" bind:checked={tls} style="width:auto" /> TLS with MeshFu's certificate for this server</label>
+      </div>
+      {#if tls && !(v.account.has_certificate && v.account.host === host)}<p class="small warn">Over TLS the test uses the certificate MeshFu holds for a server. Connect the TAK Server plugin to {host || 'this server'} first, or clear TLS for a plain TCP port (FreeTAKServer 8087).</p>{/if}
+      <div class="row wrap" style="margin-top:0.5em">
+        <label class="row" style="margin:0">Devices <input type="number" min={v.limits.clients[0]} max={v.limits.clients[1]} bind:value={clients} style="width:5.5em" /></label>
+        <label class="row" style="margin:0">Reports a minute, each <input type="number" min={v.limits.per_minute[0]} max={v.limits.per_minute[1]} bind:value={perMinute} style="width:5.5em" /></label>
+        <label class="row" style="margin:0">Seconds <input type="number" min={v.limits.seconds[0]} max={v.limits.seconds[1]} bind:value={seconds} style="width:5.5em" /></label>
+        <span class="grow"></span>
+        {#if live}<button onclick={async () => { v = (await attempt(() => api('/api/takstress', 'DELETE'))) || v }}>Stop</button>
+        {:else}<button class="primary" onclick={start} disabled={!host}>Start the test</button>{/if}
+      </div>
+      <p class="small soft">Up to {v.limits.clients[1]} devices, {v.limits.per_minute[1]} reports a minute each, {v.limits.seconds[1]} seconds. That is about {Math.round(clients * perMinute / 60)} reports a second.</p>
+    </div>
+    {#if r}
+      <div class="card">
+        <h3>{live ? 'Running…' : 'Result'} <span class="small soft" translate="no">{r.host}:{r.port}{r.tls ? ' TLS' : ''} · {clock(r.started)}</span></h3>
+        {#if r.verdict}<p><strong>{r.verdict}</strong></p>{/if}
+        {#if r.note}<p class="small warn">{r.note}</p>{/if}
+        <div class="kv small">
+          <span>Devices connected</span><strong>{r.connected} of {r.clients}{r.failed ? `, ${r.failed} could not connect` : ''}{r.dropped ? `, ${r.dropped} lost the connection` : ''}</strong>
+          <span>Reports sent</span><strong>{r.sent}</strong>
+          <span>Reports that came back</span><strong>{r.received}{r.delivered_percent != null ? ` (${r.delivered_percent}%)` : ''}</strong>
+          {#if r.latency_ms}<span>Time through the server</span><strong>{r.latency_ms.median ?? '–'} ms typical, {r.latency_ms.p95 ?? '–'} ms for 95 in 100, {r.latency_ms.worst ?? '–'} ms worst</strong>
+            <span>Time to connect</span><strong>{r.connect_ms.median ?? '–'} ms typical, {r.connect_ms.worst ?? '–'} ms worst</strong>{/if}
+        </div>
+        {#if r.timeline?.length}
+          <div class="bars" aria-label="Reports sent and received each second">{#each r.timeline as t}<div class="sec" title={`second ${t[0]}: ${t[1]} sent, ${t[2]} back`}><div class="s" style="height:{(t[1] / peak) * 100}%"></div><div class="g" style="height:{(t[2] / peak) * 100}%"></div></div>{/each}</div>
+          <div class="small soft"><span class="key s"></span> sent <span class="key g"></span> came back, each second</div>
+        {/if}
+      </div>
+    {/if}
+  {/if}
+</div>
+
+<style>
+  .page { flex: 1; overflow-y: auto; padding: 1em; display: flex; flex-direction: column; gap: 0.8em; max-width: 60em; min-width: 0; } .wrap { flex-wrap: wrap; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 0.25em 1em; margin: 0.5em 0; } .warn { color: #d97706; }
+  .bars { display: flex; align-items: flex-end; gap: 1px; height: 90px; margin-top: 0.6em; border-bottom: 1px solid var(--line); } .sec { flex: 1; display: flex; align-items: flex-end; gap: 0; height: 100%; min-width: 2px; }
+  .sec div { flex: 1; } .s, .key.s { background: #2563eb; } .g, .key.g { background: #16a34a; } .key { display: inline-block; width: 0.8em; height: 0.8em; margin-left: 0.6em; }
+</style>

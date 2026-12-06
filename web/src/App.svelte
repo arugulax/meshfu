@@ -1,0 +1,269 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { app, start, signOut, attempt, setAlerts, setChip, chime, say } from './lib/state.svelte'
+  import { api } from './lib/api'
+  import Login from './ui/Login.svelte'
+  import MapView from './ui/MapView.svelte'
+  import Inbox from './ui/Inbox.svelte'
+  import Radios from './ui/Radios.svelte'
+  import Admin from './ui/Admin.svelte'
+  import Links from './ui/Links.svelte'
+  import RadioDetail from './ui/RadioDetail.svelte'
+  import NodeBox from './ui/NodeBox.svelte'
+  import LocationBox from './ui/LocationBox.svelte'
+  import Monitor from './ui/Monitor.svelte'
+  import PlanModes from './ui/PlanModes.svelte'
+  import Incident from './ui/Incident.svelte'
+  import PluginPane from './ui/PluginPane.svelte'
+  import Weather from './ui/Weather.svelte'
+  import Reticulum from './ui/Reticulum.svelte'
+  import Layers from './ui/Layers.svelte'
+  import Wardrive from './ui/Wardrive.svelte'
+  import Stress from './ui/Stress.svelte'
+  import Translate from './ui/Translate.svelte'
+  import TakServer from './ui/TakServer.svelte'
+  import TakAdmin from './ui/TakAdmin.svelte'
+  import Telemetry from './ui/Telemetry.svelte'
+  import Board from './ui/Board.svelte'
+  import TakStress from './ui/TakStress.svelte'
+  import Feed from './ui/Feed.svelte'
+  import Irc from './ui/Irc.svelte'
+  import Settings from './ui/Settings.svelte'
+  import Games from './ui/Games.svelte'
+  import Public from './ui/Public.svelte'
+  import Automation from './ui/Automation.svelte'
+  import Resources from './ui/Resources.svelte'
+  import TakInstall from './ui/TakInstall.svelte'
+  import RadioBar from './ui/RadioBar.svelte'
+  import Plugins from './ui/Plugins.svelte'
+  import { prefs, look, arrange, dateText, timeText, paneOpt, parts, zone, zoneLabel } from './lib/prefs.svelte'
+  import PaneMenu from './ui/PaneMenu.svelte'
+  import { t } from './lib/i18n.svelte'
+
+  let ready = $state(false)
+  onMount(async () => { await attempt(start); ready = true })
+
+  const openIncidents = $derived(app.incidents.filter((i) => i.state === 'open').length)
+  const alarm = $derived(app.incidents.find((i) => i.state === 'open' && !i.seen && !i.drill && !i.mine && i.severity <= 1))
+  const unread = $derived(app.threads.reduce((n, t) => n + (t.unread || 0), 0))
+  $effect(() => { document.title = (unread ? `(${unread}) ` : '') + 'MeshFu' })
+  // every pane there is: [name, title, icon]. Plugins that are switched on come after the built-in panes.
+  const all = $derived([
+    ['map', t('Map'), '🗺️'], ['inbox', t('Inbox'), '💬'], ['incident', t('Incidents'), '🚨'], ['links', t('Links'), '🔗'], ['monitor', t('Monitor'), '📡'], ['radios', t('Radios'), '📻'],
+    ...app.plugins.filter((p) => p.enabled).map((p) => ['plugin:' + p.id, t(p.name), p.icon || '🧩']),
+    ['plugins', t('Plugin manager'), '🧩'], ['look', t('Settings'), '⚙️'], ...(app.me?.role === 'admin' ? [['takinstall', t('TAK installer'), '🧰'], ['admin', t('Admin'), '🛡️']] : []),
+  ] as [string, string, string][])
+  // the left bar: the user's own order first, anything new after it; hidden items are left out (Appearance always stays)
+  const ordered = $derived(arrange(all, prefs.order))
+  const tabs = $derived(ordered.filter((x) => x[0] === 'look' || !prefs.hidden.includes(x[0])))
+  const pinned = $derived(prefs.pinned.map((id) => all.find((x) => x[0] === id)).filter(Boolean) as [string, string, string][])
+  const titleOf = (id: string) => all.find((x) => x[0] === id)?.[1] || id
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+  let now = $state(new Date())
+  async function goDark() {
+    const on = !app.dark.on
+    if (on && !confirm(t('Go dark?') + '\n\n' + t('Every radio is disconnected, and told to stop transmitting where its firmware allows. Weather, online maps, web hooks and the TAK gateway stop. Scheduled and automatic messages are skipped, not saved up. MeshFu stays dark, even after a restart, until someone chooses Go live.'))) return
+    const out = await attempt(() => api('/api/dark', 'POST', { on }))
+    if (out) app.dark = out
+  }
+  // right-click on a panel (not on a text box, a link, the map itself or a plugin's frame) opens its customize menu
+  let menu = $state<null | { pane: string; x: number; y: number }>(null)
+  function paneMenu(e: MouseEvent, pane: string) {
+    const el = e.target as HTMLElement
+    if (el.closest('input, textarea, select, a, .maplibregl-map, iframe, [contenteditable]') || e.shiftKey) return
+    e.preventDefault()
+    menu = { pane, x: e.clientX, y: e.clientY }
+  }
+  const hasChips = $derived(Object.keys(app.chips).length > 0)
+  // the clock ticks every second only while something on the top bar is counting
+  $effect(() => { const tick = setInterval(() => (now = new Date()), hasChips ? 1000 : 5000); return () => clearInterval(tick) })
+  const span = (ms: number) => { const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600); return (h ? h + ':' + String(Math.floor(s / 60) % 60).padStart(2, '0') : Math.floor(s / 60)) + ':' + String(s % 60).padStart(2, '0') }
+  $effect(() => {                              // a countdown that has run out sounds once, says so, and leaves the bar
+    for (const [cid, c] of Object.entries(app.chips)) if (c.until && now.getTime() >= c.until) { const [pl, key] = cid.split(':'); setChip(pl, key, null); if (c.ring) chime(); say(c.label + ' finished') }
+  })
+  let drawer = $state(false)                 // on a narrow screen the left bar slides over the page
+  // one pane at a time, or with "Side by side" up to four across; any pane opens alone in a new browser tab through its #name
+  let side = $state(localStorage.getItem('meshfu-side') === '1'), panes = $state<string[]>(JSON.parse(localStorage.getItem('meshfu-panes') || '["map","inbox"]'))
+  const shownPanes = $derived((side ? panes.filter((t) => all.some((x) => x[0] === t)) : [all.some((x) => x[0] === app.tab) ? app.tab : 'map']) as string[])
+  function pick(id: string) {
+    drawer = false
+    if (!side) { app.tab = id; return }
+    panes = panes.includes(id) ? (panes.length > 1 ? panes.filter((t) => t !== id) : panes) : [...panes, id].slice(-4)
+    app.tab = id
+  }
+  $effect(() => { localStorage.setItem('meshfu-side', side ? '1' : '0'); localStorage.setItem('meshfu-panes', JSON.stringify(panes)) })
+  $effect(() => { if (side && !panes.includes(app.tab)) panes = [...panes, app.tab].slice(-4) })      // a jump made inside a pane (for example "Message" on the map) brings its pane in
+  const fromHash = () => { const h = decodeURIComponent(location.hash.slice(1)); if (h && /^[a-z]+(:[A-Za-z0-9_-]{1,24})?$/.test(h)) { side = false; app.tab = h === 'plan' ? 'plugin:plan' : h } }
+  onMount(() => { fromHash(); window.addEventListener('hashchange', fromHash) })
+  const left = $derived(app.me?.expires ? Math.max(0, Math.round((app.me.expires - Date.now() / 1000) / 60)) : 0)
+</script>
+
+{#if !ready}
+  <p class="soft" style="padding:2em">Loading…</p>
+{:else if !app.config}
+  <div class="away card">
+    <h2>MeshFu</h2>
+    <p>Can't reach the server. This device may be offline, or the server may be stopped.</p>
+    <p><button class="primary" onclick={async () => { ready = false; await attempt(start); ready = true }}>Try again</button></p>
+  </div>
+{:else if !app.me}
+  <Login />
+{:else}
+  <div class="shell">
+    <header>
+      <button class="plain burger" onclick={() => { if (window.matchMedia('(max-width: 800px)').matches) drawer = !drawer; else prefs.navOpen = !prefs.navOpen }}
+        aria-label={prefs.navOpen ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={prefs.navOpen} title="Expand or collapse the sidebar">☰</button>
+      <a class="brand" href="#map" aria-label="MeshFu"><img src="/logo.svg" alt="" width="30" height="30" /><span class="wordmark" translate="no"><span class="w1">Mesh</span><span class="w2">Fu</span></span></a>
+      <nav class="top" aria-label="Pinned">
+        {#each pinned as [id, title, icon]}
+          <button class:on={side ? panes.includes(id) : app.tab === id} onclick={() => pick(id)} title={title}>
+            <span aria-hidden="true">{icon}</span><span class="word">{title}</span>{#if id === 'inbox' && unread}<span class="badge">{unread}</span>{/if}{#if id === 'incident' && openIncidents}<span class="badge" style="background:var(--bad)">{openIncidents}</span>{/if}
+          </button>
+        {/each}
+      </nav>
+      <span class="grow"></span>
+      {#if !side}<button class="plain" onclick={(e) => { const r = e.currentTarget.getBoundingClientRect(); menu = { pane: shownPanes[0], x: r.right - 290, y: r.bottom + 4 } }} title={t('Customize this panel (or right-click the panel)')} aria-label={t('Customize this panel')}>⋯</button>{/if}
+      {#if app.me.role !== 'viewer'}
+        <button class="plain darkbtn" class:on={app.dark.on} onclick={goDark} disabled={app.dark.busy} title={app.dark.on ? t('MeshFu is dark. Reconnect radios and resume internet use.') : t('Disconnect every radio, silence them where possible, and stop all internet use.')}>
+          {app.dark.busy ? '…' : app.dark.on ? '🌑 ' + t('Go live') : '🌑 ' + t('Go dark')}</button>
+      {/if}
+      {#each Object.entries(app.chips) as [cid, c] (cid)}
+        <button class="plain chipbtn" onclick={() => pick('plugin:' + c.plugin)} title={t('Open {name}', { name: c.label })}>
+          <span aria-hidden="true">{app.plugins.find((p) => p.id === c.plugin)?.icon || '🧩'}</span>
+          <span class="word">{c.label}</span><span class="tab">{c.until ? span(c.until - now.getTime()) : c.since ? span(now.getTime() - c.since) : c.text || ''}</span>
+        </button>
+      {/each}
+      {#if prefs.topClock}<span class="now" title={t('Day, date and time on this device')}>{t(DAYS[parts(now).wd])} {dateText(now)} {timeText(now)}{zone() ? ' ' + zoneLabel(now) : ''}</span>{/if}
+      {#if !app.online}<span class="chip" style="background:var(--bad)">{t('Not connected to the server')}</span>{/if}
+      <button class="plain" onclick={() => (app.showLocation = true)} title="Server location">
+        📍 <span class="word">{app.location?.fix ? ({ gpsd: 'GPS', nmea: 'NMEA', modem: 'Modem', radio: 'Radio', browser: 'Device', fixed: 'Fixed' } as Record<string, string>)[app.location.fix.source] : 'No position'}</span>
+      </button>
+      <select class="alerts" value={app.alerts} onchange={(e) => setAlerts(e.currentTarget.value as any)} aria-label="Alerts" title="Sound and notifications for new messages">
+        <option value="off">🔕 No alerts</option><option value="private">🔔 Direct and private</option><option value="all">🔔 All messages</option>
+      </select>
+      <button class="plain" onclick={() => (prefs.theme = look.theme === 'light' || look.theme === 'contrast' ? 'dark' : 'light')} title={t('Switch between light and dark')} aria-label={t('Switch between light and dark')}>{look.theme === 'light' || look.theme === 'contrast' ? '🌙' : '☀️'}</button>
+      <span class="who small">{app.me.name} · {app.me.role}</span>
+      <button class="plain" onclick={signOut} title="Sign out" aria-label="Sign out"><span class="word">{t('Sign out')}</span><span class="ico" aria-hidden="true">⏻</span></button>
+    </header>
+    {#if prefs.radioBar}<RadioBar />{/if}
+    {#if app.dark.on}
+      <div class="banner darkbanner">
+        <strong>{t('DARK')}</strong>
+        <span class="grow">{t('No radio is connected and nothing is fetched from the internet. Messages are not sent.')}
+          {#if app.dark.report?.length}<details class="small"><summary>{t('What was done to each radio')}</summary>{#each app.dark.report as line}<div>{line}</div>{/each}</details>{/if}</span>
+        {#if app.me.role !== 'viewer'}<button onclick={goDark} disabled={app.dark.busy}>{t('Go live')}</button>{/if}
+      </div>
+    {/if}
+    {#if app.stale}
+      <div class="banner"><span class="grow">{t('MeshFu was updated on the server. Reload to get the new version; some things will not work until you do.')}</span><button onclick={() => location.reload()}>{t('Reload')}</button></div>
+    {/if}
+    {#if app.me.kind === 'breakglass'}
+      <div class="banner">Emergency access. This session ends in {left} min and its use is recorded in the audit log.</div>
+    {/if}
+    {#if app.me.tak_offer}
+      <div class="banner"><span class="grow">Do your people use TAK (ATAK, iTAK or WinTAK)? MeshFu can install a TAK server on this machine, or connect to one you already have. This is optional.</span>
+        <button class="primary" onclick={() => { app.me.tak_offer = false; app.tab = 'takinstall'; api('/api/installer/offered', 'POST').catch(() => {}) }}>Open the TAK installer</button>
+        <button onclick={() => { app.me.tak_offer = false; api('/api/installer/offered', 'POST').catch(() => {}) }}>Not now</button></div>
+    {/if}
+    {#if app.me.glass_unreviewed}
+      <div class="banner">
+        Emergency access was used {app.me.glass_unreviewed} time{app.me.glass_unreviewed > 1 ? 's' : ''} since the last review. See the audit log under Admin.
+        <button onclick={async () => { await attempt(() => api('/api/audit/glass-reviewed', 'POST')); app.me.glass_unreviewed = 0 }}>Mark reviewed</button>
+      </div>
+    {/if}
+    {#if alarm}
+      <div class="banner alarm">🚨 {alarm.words}{alarm.text ? ' — “' + alarm.text + '”' : ''}
+        <button onclick={() => (app.tab = 'incident')}>Open incidents</button></div>
+    {/if}
+    <div class="body">
+      {#if drawer}<button class="shade" aria-label="Close menu" onclick={() => (drawer = false)}></button>{/if}
+      <nav class="side" class:narrow={!prefs.navOpen} class:drawer aria-label="Main">
+        <div class="items">
+          {#each tabs as [id, title, icon], i (id)}
+            {#if id.startsWith('plugin:') && !tabs[i - 1]?.[0].startsWith('plugin:')}<div class="sep"></div>{/if}
+            {#if !id.startsWith('plugin:') && tabs[i - 1]?.[0].startsWith('plugin:')}<div class="sep"></div>{/if}
+            <button class:on={side ? panes.includes(id) : app.tab === id} onclick={() => pick(id)} title={title} aria-current={app.tab === id ? 'page' : undefined}>
+              <span class="icon" aria-hidden="true">{icon}</span><span class="word grow ellipsis">{title}</span>
+              {#if id === 'inbox' && unread}<span class="badge">{unread}</span>{/if}{#if id === 'incident' && openIncidents}<span class="badge" style="background:var(--bad)">{openIncidents}</span>{/if}
+            </button>
+          {/each}
+        </div>
+        <label class="sidebox small" title="Show up to four panes side by side"><input type="checkbox" bind:checked={side} style="width:auto" /> <span class="word">{t('Side by side')}</span></label>
+      </nav>
+      <main>
+        {#each shownPanes as t (t)}
+          <section class="pane" class:several={shownPanes.length > 1} class:dense={!!paneOpt(t, 'dense')} role="group" aria-label={titleOf(t)} oncontextmenu={(e) => paneMenu(e, t)}
+            style="font-size:{paneOpt(t, 'size')}em;{paneOpt(t, 'tint') === 'panel' ? 'background:var(--panel);' : paneOpt(t, 'tint') === 'accent' ? 'background:color-mix(in srgb, var(--accent) 7%, var(--bg));' : ''}">
+            {#if shownPanes.length > 1}
+              <div class="panehead small"><strong>{titleOf(t)}</strong><span class="grow"></span>
+                <button onclick={(e) => { const r = e.currentTarget.getBoundingClientRect(); menu = { pane: t, x: r.right - 290, y: r.bottom + 4 } }} title="Customize this panel" aria-label="Customize this panel">⋯</button>
+                <a href={'#' + t} target="_blank" rel="noopener">Open in new tab</a><button onclick={() => pick(t)} aria-label="Close pane">×</button></div>
+            {/if}
+            <div class="panebody">
+              {#if t === 'map'}<MapView />{:else if t === 'inbox'}<Inbox />{:else if t === 'incident'}<Incident />{:else if t === 'links'}<Links />{:else if t === 'monitor'}<Monitor />{:else if t === 'radios'}{#if app.manage}<RadioDetail />{:else}<Radios />{/if}{:else if t === 'look'}<Settings items={all} />{:else if t === 'plugins'}<Plugins />{:else if t === 'plugin:plan'}<PlanModes />{:else if t === 'plugin:weather'}<Weather />{:else if t === 'plugin:reticulum'}<Reticulum />{:else if t === 'plugin:layers'}<Layers />{:else if t === 'plugin:wardrive'}<Wardrive />{:else if t === 'plugin:stress'}<Stress />{:else if t === 'plugin:translate'}<Translate />{:else if t === 'plugin:takserver'}<TakServer />{:else if t === 'plugin:takadmin'}<TakAdmin base="/api/takadmin" title="TAK Server management" />{:else if t === 'plugin:otsadmin'}<TakAdmin base="/api/otsadmin" title="OpenTAKServer management" />{:else if t === 'plugin:ftsadmin'}<TakAdmin base="/api/ftsadmin" title="FreeTAKServer management" />{:else if t === 'plugin:voice'}<TakAdmin base="/api/voice" title="Voice (Mumble)" />{:else if t === 'plugin:video'}<TakAdmin base="/api/video" title="Video relay (MediaMTX)" />{:else if t === 'plugin:telemetry'}<Telemetry />{:else if t === 'plugin:board'}<Board />{:else if t === 'plugin:public'}<Public />{:else if t === 'plugin:automation'}<Automation />{:else if t === 'plugin:resources'}<Resources />{:else if t === 'takinstall'}<TakInstall />{:else if t === 'plugin:tictactoe'}<Games kind="tictactoe" title="Tic-tac-toe" />{:else if t === 'plugin:checkers'}<Games kind="checkers" title="Checkers" />{:else if t === 'plugin:chess'}<Games kind="chess" title="Chess" />{:else if t === 'plugin:takstress'}<TakStress />{:else if t === 'plugin:feed'}<Feed />{:else if t === 'plugin:irc'}<Irc />{:else if t.startsWith('plugin:')}<PluginPane id={t.slice(7)} />{:else if t === 'admin'}<Admin />{/if}
+            </div>
+          </section>
+        {/each}
+      </main>
+    </div>
+    {#if menu}<PaneMenu pane={menu.pane} title={titleOf(menu.pane)} x={menu.x} y={menu.y} close={() => (menu = null)} />{/if}
+    {#if app.nodeBox}<NodeBox />{/if}
+    {#if app.showLocation}<LocationBox />{/if}
+    {#if app.notice}<div class="toast" role="status">{app.notice}</div>{/if}
+  </div>
+{/if}
+
+<style>
+  .shell { display: flex; flex-direction: column; height: 100%; }
+  .away { max-width: 26em; margin: 4em auto; }
+  header { display: flex; align-items: center; gap: 0.6em; background: var(--head); color: var(--head-ink); padding: 0.3em 0.6em; }
+  .brand { display: flex; align-items: center; gap: 0.45em; text-decoration: none; }
+  .wordmark { font: 300 1.45em Quicksand, Nunito, 'Varela Round', 'Segoe UI', system-ui, sans-serif; letter-spacing: 0.03em; }
+  .w1 { color: #43b0ff; } .w2 { color: #7cc4ff; }
+  :global(:root[data-theme="night"]) .w1, :global(:root[data-theme="night"]) .w2 { color: var(--head-ink); } :global(:root[data-theme="night"]) .brand img { filter: grayscale(1) brightness(0.6) sepia(1) hue-rotate(-50deg) saturate(4); }
+  @media (max-width: 560px) { .wordmark { display: none; } }
+  .burger { font-size: 1.2em; padding: 0.1em 0.5em; }
+  nav.top { display: flex; gap: 0.2em; margin-left: 0.6em; min-width: 0; overflow: hidden; }
+  nav.top button, .plain { background: transparent; border-color: transparent; color: var(--head-ink); display: flex; gap: 0.4em; align-items: center; white-space: nowrap; }
+  nav.top button.on { background: rgba(255, 255, 255, 0.16); }
+  .who { opacity: 0.8; white-space: nowrap; }
+  .chipbtn { background: rgba(255, 255, 255, 0.14) !important; border-radius: 999px; padding: 0.15em 0.7em; } .tab { font-variant-numeric: tabular-nums; }
+  .darkbtn.on { background: #000 !important; outline: 1px solid var(--head-ink); } .darkbanner { background: #000; align-items: flex-start; } .darkbanner summary { cursor: pointer; }
+  .now { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  @media (max-width: 560px) { .now { display: none; } }
+  .ico { display: none; }
+  .alerts { width: auto; background: transparent; color: var(--head-ink); border-color: transparent; }
+  .alerts option { color: #111; }
+  .banner { background: #7a4b00; color: #fff; padding: 0.5em 0.9em; display: flex; gap: 1em; align-items: center; }
+  .alarm { background: #a11; font-weight: 600; }
+  .body { flex: 1; min-height: 0; display: flex; position: relative; }
+  nav.side { width: 13.5em; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); transition: width 0.12s; }
+  nav.side .items { flex: 1; overflow-y: auto; padding: 0.4em; display: flex; flex-direction: column; gap: 0.15em; }
+  nav.side button { display: flex; gap: 0.6em; align-items: center; text-align: left; border-color: transparent; background: transparent; padding: 0.5em 0.6em; width: 100%; }
+  nav.side button:hover { background: var(--bg); }
+  nav.side button.on { background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); font-weight: 600; }
+  .icon { width: 1.5em; text-align: center; flex: none; }
+  .sep { border-top: 1px solid var(--line); margin: 0.4em 0.2em 0.1em; padding: 0.3em 0.4em 0; min-height: 0.3em; }
+  nav.side.narrow { width: 3.4em; }
+  nav.side.narrow .word { display: none; }
+  nav.side.narrow button { justify-content: center; padding: 0.5em 0; position: relative; }
+  nav.side.narrow .badge { position: absolute; top: 0; right: 0; font-size: 0.65em; }
+  .sidebox { margin: 0; padding: 0.6em 0.9em; display: flex; gap: 0.4em; align-items: center; border-top: 1px solid var(--line); }
+  .shade { display: none; }
+  main { flex: 1; min-height: 0; min-width: 0; display: flex; }
+  .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; } .pane.several { border-right: 2px solid var(--line); }
+  .pane.dense :global(button), .pane.dense :global(input), .pane.dense :global(select) { padding-top: 0.15em; padding-bottom: 0.15em; } .pane.dense :global(.card) { padding: 0.5em; } .pane.dense :global(td), .pane.dense :global(th) { padding-top: 0.05em; padding-bottom: 0.05em; }
+  .panehead { display: flex; gap: 0.6em; align-items: center; padding: 0.2em 0.6em; background: var(--panel); border-bottom: 1px solid var(--line); } .panehead button { padding: 0 0.4em; }
+  .panebody { flex: 1; min-height: 0; display: flex; }
+  @media (max-width: 1100px) { nav.top .word { display: none; } }
+  @media (max-width: 800px) {
+    nav.side, nav.side.narrow { position: absolute; z-index: 40; top: 0; bottom: 0; left: 0; width: 14em; transform: translateX(-105%); transition: transform 0.15s; box-shadow: 2px 0 12px rgba(0, 0, 0, 0.3); }
+    nav.side.drawer { transform: none; }
+    nav.side.narrow .word { display: inline; } nav.side.narrow button { justify-content: flex-start; padding: 0.5em 0.6em; }
+    .shade { display: block; position: absolute; inset: 0; z-index: 39; background: rgba(0, 0, 0, 0.35); border: 0; border-radius: 0; }
+    .sidebox, .who, header .word { display: none; }
+    header .ico { display: inline; } .alerts { width: 2.8em; padding-left: 0.2em; padding-right: 0; } header { gap: 0.2em; } nav.top { margin-left: 0.2em; flex: 1; }
+    nav.top button, .plain { padding: 0.4em 0.45em; }
+  }
+  .toast { position: fixed; bottom: 1em; left: 50%; transform: translateX(-50%); background: var(--head); color: var(--head-ink); padding: 0.6em 1em; border-radius: 8px; max-width: 90vw; z-index: 50; }
+</style>

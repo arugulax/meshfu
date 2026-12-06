@@ -1,0 +1,2755 @@
+"""The web API. Paths, row shapes and event names follow Multimesh's docs/API.md (version 1) wherever they can;
+what is new here is marked NEW in docs/API.md of this repository."""
+import asyncio, json, os, re, time
+from collections import deque
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
+
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from .. import __version__
+from ..core.auth import Auth, AuthError, rank
+from ..core.hub import Hub
+from ..core.radios import Radios
+from ..core.secrets import Vault
+from ..core.store import Store
+from ..drivers.base import RadioError
+from ..drivers.host import DriverHost
+from ..services.bridges import Bridges
+from ..services.hooks import Hooks
+from ..services.library import Library, key_of
+from ..services.location import Location
+from ..services.tak import Tak
+from ..services.scheduler import Scheduler
+from ..services.incidents import Incidents
+from ..services.upkeep import Upkeep, CLEARS
+from ..services.plugins import Plugins, PluginError
+from ..services.dark import Dark
+from ..services.wardrive import Wardrive
+from ..services.stress import Stress, StressError
+from ..services.translate import Translate, TranslateError
+from ..services.takserver import TakServer, TakServerError
+from ..services.coverage import Coverage
+from ..services.places import Places
+from ..services.weather import Weather, WeatherError, RADARS
+from ..services.layers import Layers, LayerError, CATALOG, TYPES as LAYER_TYPES
+from ..core import backup as install_backup, pictures
+from .. import mecp
+from ..services import bluetooth, diagnostics
+from ..services.sticks import Sticks, load_profile
+from ..services.maps import Maps, MapsError, gpx, kml, tak_package
+
+COOKIE = "mm_session"
+API_LEVEL = 3
+PROTOCOLS = {"meshtastic": "Meshtastic", "meshcore": "MeshCore", "meshtastic-mqtt": "Meshtastic over MQTT", "reticulum": "Reticulum (LXMF)", "meshcom": "MeshCom (receive only)", "lora-sdr": "LoRa by SDR (receive only)", "aprs": "APRS", "sms": "SMS (cellular modem)", "iridium": "Iridium satellite", "adsb": "Aircraft (ADS-B)", "ais": "Ships (AIS)", "demo": "Demo"}
+
+
+def create_app(cfg, host_options=None):
+    store = Store(cfg.db_path)
+    auth = Auth(store, cfg.token)
+    hub = Hub()
+
+    def on_packet(radio_id, pkt):
+        radios.record(radio_id, pkt)
+
+    answers = deque(maxlen=200)                 # what nodes answered when asked, kept until the server restarts
+
+    def on_event(radio_id, kind, data):
+        if kind == "tool" and isinstance(data, dict):
+            answers.appendleft(dict(data, radio_id=radio_id))
+        if kind == "channels":                  # the host just read a radio's list (with keys); the pages get none of it
+            radios.learned(radio_id, host.get(radio_id).channels)
+            data = None
+        hub.publish(radio_id, kind, data)
+
+    dark = {"on": bool((store.pref("dark") or {}).get("on"))}        # go dark: no radio, no outside request (services/dark.py)
+    host = DriverHost(on_packet, on_event, **(host_options or {}))
+    radios = Radios(store, host, hub)
+    radios.is_dark = lambda: dark["on"]
+    vault = Vault(cfg.key_path if cfg.db_path != ":memory:" else ":memory:")
+    library = Library(store, vault)
+    radios.on_channels.append(library.remember)
+    bridges = Bridges(store, radios)
+    hooks = Hooks(store, hub, vault)
+    location = Location(store, radios)
+    maps = Maps(cfg, store)
+    tak = Tak(cfg, store, radios, location)
+    scheduler = Scheduler(store, radios)
+    incidents = Incidents(store, radios)
+    upkeep = Upkeep(store, radios, cfg.data_dir if cfg.db_path != ":memory:" else "", lambda: dark["on"])
+    incidents.options, incidents.blocked = (lambda: upkeep.conf["mecp"]), upkeep.mecp_blocked
+    location.follow_s = lambda: upkeep.conf["follow_min"] * 60
+    plugins = Plugins(store, cfg.data_dir)
+    places, weather = Places(cfg.data_dir), Weather(store)
+    layers = Layers(store, cfg, lambda: dark["on"], lambda: plugins.on("weather"), {"wx-radar": weather.tile})
+    sticks = Sticks(store, host, hub, load_profile(cfg.sticks_path), cfg.usb_root)
+    pairing = None
+
+    async def before_start(proc):
+        if proc.conn.startswith("ble:"):         # BlueZ may still hold the link from the driver that just ended
+            await asyncio.get_running_loop().run_in_executor(None, bluetooth.release, proc.conn[4:].split("/")[0])
+
+    host.before_start = before_start
+
+    def radio_options(r):
+        try:
+            options = json.loads(vault.open(r.get("options")) or "null")
+        except Exception:
+            return None
+        if r.get("protocol") == "reticulum" and isinstance(options, dict):
+            # the identity folder is always the one inside the data folder as it is now: the stored path is the one from when the
+            # radio was added, and is wrong once the data folder has moved (another machine, or into a container)
+            options = dict(options, dir=os.path.join(cfg.data_dir, "reticulum", r["id"]))
+        return options
+
+    @asynccontextmanager
+    async def lifespan(app):
+        nonlocal pairing
+        loop = asyncio.get_running_loop()
+        pairing = bluetooth.Pairing(lambda state: loop.call_soon_threadsafe(hub.publish, None, "bluetooth", state))
+        try:
+            pairing.watch()
+        except Exception:
+            pass                                 # no Bluetooth on this server
+        for r in store.radios():
+            p = host.add(r["id"], r["protocol"], r["conn"], radio_options(r))
+            if r["enabled"] and not dark["on"] and not upkeep.off(r["protocol"]):        # a server that was dark when it stopped starts dark
+                p.start()
+        hooks.is_dark = lambda: dark["on"]
+        hooks.start()
+        location.start()
+        if not dark["on"]:
+            await tak.start()
+            app.state.board.start()
+            app.state.feed.start()
+            await app.state.irc.start()
+        scheduler.start()
+        incidents.start()
+        app.state.games.start()
+        app.state.resources.start()
+        app.state.automation.start()
+        upkeep.start()
+
+        async def tidy_feeds():
+            while True:
+                try:
+                    old = time.time() - 86400
+                    for r in store.radios():
+                        if r["protocol"] in ("adsb", "ais"):
+                            store._run("DELETE FROM positions WHERE radio_id=? AND t<?", (r["id"], old))
+                            store._run("DELETE FROM metrics WHERE radio_id=? AND t<?", (r["id"], old))
+                            store._run("DELETE FROM nodes WHERE radio_id=? AND last_heard<? AND owned=0 AND nickname IS NULL", (r["id"], old))
+                except Exception:
+                    pass
+                await asyncio.sleep(1800)
+        tidy = asyncio.get_running_loop().create_task(tidy_feeds())
+        yield
+        tidy.cancel()
+        await app.state.resources.close()
+        await upkeep.close()
+        await incidents.close()
+        await scheduler.close()
+        await tak.close()
+        app.state.feed.close()
+        await app.state.irc.close()
+        try:
+            pairing.close()
+        except Exception:
+            pass
+        await location.close()
+        await hooks.close()
+        await host.close()
+        store.close()
+
+    app = FastAPI(title="meshfu", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app.state.scheduler, app.state.incidents = scheduler, incidents
+    darkness = Dark(store, host, radios, tak, hub, dark)
+    darkness.skip = upkeep.off
+    wardrive = Wardrive(store, hub, location, lambda: plugins.on("wardrive"))
+    stress = Stress(radios, hub, store, lambda: dark["on"])
+    translate = Translate(cfg.data_dir)
+    takserver = TakServer(store, cfg.data_dir)
+    coverage = Coverage(cfg.data_dir, lambda: dark["on"])
+    tak.account = takserver
+    app.state.store_dir, app.state.location, app.state.maps, app.state.tak = cfg.data_dir, location, maps, tak
+    app.state.store, app.state.auth, app.state.host, app.state.hub, app.state.radios, app.state.bridges, app.state.hooks = store, auth, host, hub, radios, bridges, hooks
+
+    @app.exception_handler(RadioError)
+    async def radio_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, 409)
+
+    @app.exception_handler(MapsError)
+    async def maps_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, 409)
+
+    @app.exception_handler(AuthError)
+    async def auth_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, 400)
+
+    # ---- who is asking
+    def token_of(conn):
+        a = conn.headers.get("authorization", "")
+        return a[7:] if a.startswith("Bearer ") else conn.cookies.get(COOKIE)
+
+    def same_site(conn):
+        origin = conn.headers.get("origin")
+        return not origin or urlsplit(origin).netloc == conn.headers.get("host")
+
+    def need(role):
+        def dep(request: Request):
+            if not same_site(request):
+                raise HTTPException(403, "This request came from another website.")
+            who = auth.who(token_of(request))
+            if not who:
+                raise HTTPException(401, "Not signed in.")
+            if rank(who["role"]) < rank(role):
+                raise HTTPException(403, "This requires the %s role. You are signed in as %s." % (role, who["role"]))
+            return who
+        return dep
+
+    viewer, operator, admin = Depends(need("viewer")), Depends(need("operator")), Depends(need("admin"))
+
+    def radio_or_404(radio_id):
+        r = store.radio(radio_id)
+        if not r:
+            raise HTTPException(404, "Radio not found.")
+        return r
+
+    def radio_view(r):
+        p = host.get(r["id"])
+        r = {k: v for k, v in r.items() if k != "options"}       # a driver's options can hold a password
+        return dict(r, status=p.status if p else None, about=p.about if p else {}, restarts=p.restarts if p else 0, channels=radios.channels(r["id"]))
+
+    # ---- signing in (NEW: accounts, levels, break glass)
+    @app.get("/api/config")
+    def config():
+        return {"version": __version__, "build": page_build(), "api": API_LEVEL, "protocols": {k: v for k, v in PROTOCOLS.items() if k != "demo" or cfg.demo},
+                "setup": not auth.has_accounts(), "password": True, "tiles": "/api/layers/server/{z}/{x}/{y}" if cfg.tiles else "", "tiles_attribution": cfg.tiles_attribution, "maps": maps.about()}
+
+    @app.post("/api/setup")
+    def setup(request: Request, body: dict = Body(...)):
+        """Make the first administrator. Works once, while there is no account."""
+        if auth.has_accounts():
+            raise HTTPException(403, "This server is already set up.")
+        if not same_site(request):
+            raise HTTPException(403, "This request came from another website.")
+        auth.add_account(body.get("name"), "admin", body.get("password"))
+        return {"ok": True}
+
+    @app.post("/api/login")
+    def login(request: Request, body: dict = Body(...)):
+        if not same_site(request):
+            raise HTTPException(403, "This request came from another website.")
+        try:
+            where = request.client.host if request.client else "?"
+            token = auth.glass_redeem(body["code"], where) if body.get("code") else auth.login(body.get("name"), body.get("password"))
+        except AuthError as e:
+            raise HTTPException(401, str(e))
+        who = auth.who(token)
+        resp = JSONResponse(who)
+        resp.set_cookie(COOKIE, token, httponly=True, samesite="strict", secure=request.url.scheme == "https",
+                        max_age=int(who["expires"] - time.time()))
+        return resp
+
+    @app.post("/api/logout")
+    def logout(request: Request):
+        auth.logout(token_of(request))
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(COOKIE)
+        return resp
+
+    @app.get("/api/me")
+    def me(who=viewer):
+        offer = who["role"] == "admin" and not store.pref("installer_offered") and not (store.pref("takadmin") or {}).get("servers")      # the TAK installer, offered once
+        return dict(who, glass_unreviewed=(store.pref("glass_unreviewed") or 0) if who["role"] == "admin" else None, tak_offer=bool(offer))
+
+    @app.get("/api/accounts")
+    def accounts(who=admin):
+        return auth.accounts()
+
+    @app.post("/api/accounts")
+    def account_add(body: dict = Body(...), who=admin):
+        auth.add_account(body.get("name"), body.get("role"), body.get("password"), by=who["name"])
+        return auth.accounts()
+
+    @app.patch("/api/accounts/{account_id}")
+    def account_edit(account_id: int, body: dict = Body(...), who=admin):
+        auth.edit_account(account_id, who["name"], role=body.get("role"), password=body.get("password"), disabled=body.get("disabled"))
+        return auth.accounts()
+
+    @app.get("/api/audit")
+    def audit(who=admin):
+        return store.audit_list()
+
+    @app.post("/api/audit/glass-reviewed")
+    def glass_reviewed(who=admin):
+        auth.glass_reviewed(who["name"])
+        return {"ok": True}
+
+    # ---- radios
+    @app.get("/api/radios")
+    def radios_list(who=viewer):
+        return [radio_view(r) for r in store.radios()]
+
+    @app.post("/api/radios")
+    async def radio_add(body: dict = Body(...), who=admin):
+        protocol, conn = body.get("protocol"), (body.get("conn") or "").strip()
+        if protocol not in PROTOCOLS or (protocol == "demo" and not cfg.demo):
+            raise HTTPException(400, "Unknown radio type.")
+        if upkeep.off(protocol):
+            raise HTTPException(409, "This kind of radio is not switched on yet. An administrator switches it on under Settings, Server, Radio types.")
+        if not conn:
+            raise HTTPException(400, "Enter the radio's connection.")
+        r = store.add_radio(protocol, conn, body.get("label"))
+        store.audit(who["name"], "radio added", "%s %s" % (r["id"], conn))
+        options = body.get("options") if isinstance(body.get("options"), dict) else None
+        if protocol in ("meshtastic-mqtt", "lora-sdr") and options:        # channels may name library entries in place of keys
+            for c in options.get("channels") or []:
+                if c.get("lib_id") is not None:
+                    row = library.get(c.pop("lib_id"))
+                    if not row:
+                        raise HTTPException(404, "That key library entry no longer exists.")
+                    c["name"], c["key_b64"] = c.get("name") or row["name"], row["key_b64"]
+        if protocol == "reticulum":              # each Reticulum radio keeps its identity in its own private folder
+            options = dict(options or {}, dir=os.path.join(cfg.data_dir, "reticulum", r["id"]), name=(options or {}).get("name") or body.get("label") or "MeshFu")
+        if options:
+            store._run("UPDATE radios SET options=? WHERE id=?", (vault.seal(json.dumps(options)), r["id"]))
+        host.add(r["id"], protocol, conn, options).start()
+        hub.publish(None, "radios", None)
+        return radio_view(r)
+
+    @app.patch("/api/radios/{radio_id}")
+    def radio_edit(radio_id: str, body: dict = Body(...), who=admin):
+        radio_or_404(radio_id)
+        r = store.update_radio(radio_id, **{k: body[k] for k in ("label", "color") if k in body})
+        hub.publish(None, "radios", None)
+        return radio_view(r)
+
+    @app.delete("/api/radios/{radio_id}")
+    async def radio_remove(radio_id: str, who=admin):
+        radio_or_404(radio_id)
+        r = store.radio(radio_id)
+        await host.remove(radio_id)
+        store.remove_radio(radio_id)
+        if r["conn"].startswith("ble:"):         # so it can be added again from scratch
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, bluetooth.forget, r["conn"][4:].split("/")[0])
+            except Exception:
+                pass
+        store.audit(who["name"], "radio removed", radio_id)
+        hub.publish(None, "radios", None)
+        return {"ok": True}
+
+    @app.post("/api/radios/{radio_id}/connect")
+    async def radio_connect(radio_id: str, who=operator):
+        r = radio_or_404(radio_id)
+        if dark["on"]:
+            raise HTTPException(409, "MeshFu is dark. Go live to connect radios.")
+        if upkeep.off(r["protocol"]):
+            raise HTTPException(409, "This kind of radio is not switched on. An administrator switches it on under Settings, Server, Radio types.")
+        if r.get("stick") and sticks.enabled:    # a transceiver is first put on this radio's protocol
+            await sticks.assign(r["stick"], r["protocol"])
+            return {"ok": True}
+        store.update_radio(radio_id, enabled=1)
+        host.get(radio_id).start()
+        return {"ok": True}
+
+    @app.post("/api/radios/{radio_id}/disconnect")
+    async def radio_disconnect(radio_id: str, who=operator):
+        radio_or_404(radio_id)
+        store.update_radio(radio_id, enabled=0)
+        await host.get(radio_id).stop()
+        return {"ok": True}
+
+    @app.get("/api/radios/{radio_id}/channels")
+    async def channels(radio_id: str, who=admin):
+        """Every slot, WITH keys."""
+        radio_or_404(radio_id)
+        return await radios.channels_fresh(radio_id, keys=True)
+
+    def wanted_key(body, lengths):
+        """The key a request asks for: one from the library, a new random one, or one given as base64."""
+        if body.get("lib_id") is not None:
+            row = library.get(body["lib_id"])
+            if not row:
+                raise HTTPException(404, "That key library entry no longer exists.")
+            return row["key_b64"], row["name"]
+        if body.get("generate"):
+            import base64, os
+            if int(body["generate"]) not in lengths:
+                raise HTTPException(400, "A new key for this radio must be %s bytes." % " or ".join(str(n) for n in lengths if n > 1))
+            return base64.b64encode(os.urandom(int(body["generate"]))).decode(), None
+        if "key_b64" in body:
+            key_of(body["key_b64"])
+            return body["key_b64"], None
+        raise HTTPException(400, "Provide a key, generate a new one, or choose one from the key library.")
+
+    @app.put("/api/radios/{radio_id}/channels/{slot}")
+    async def channel_write(radio_id: str, slot: int, body: dict = Body(...), who=admin):
+        radio_or_404(radio_id)
+        key_b64, lib_name = wanted_key(body, radios.proc(radio_id).about.get("key_lengths") or (16,))
+        name = body["name"] if "name" in body else (lib_name or "")
+        rows = await radios.set_channel(radio_id, slot, name, key_b64, body.get("precision"))
+        store.audit(who["name"], "channel saved", "%s slot %d" % (radio_id, slot))
+        return rows
+
+    @app.put("/api/radios/{radio_id}/channels/{slot}/precision")
+    async def channel_precision(radio_id: str, slot: int, body: dict = Body(...), who=admin):
+        """How exactly this radio shares its position on one channel (0 = not at all, 32 = exact). The channel's name and key stay as they are."""
+        radio_or_404(radio_id)
+        try:
+            precision = int(body.get("precision"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Give the precision as a number from 0 to 32.")
+        rows = await radios.channels_fresh(radio_id, keys=True)
+        row = next((c for c in rows if c["index"] == slot and c.get("used")), None)
+        if not row:
+            raise HTTPException(404, "That channel slot is empty.")
+        if row.get("precision") is None:
+            raise HTTPException(400, "This type of radio has no per-channel position setting.")
+        out = await radios.set_channel(radio_id, slot, row["name"], row["key_b64"], precision)
+        store.audit(who["name"], "position sharing changed", "%s slot %d: precision %d" % (radio_id, slot, precision))
+        return [{k: c.get(k) for k in ("index", "name", "title", "private", "precision")} for c in out if c.get("used")]
+
+    @app.delete("/api/radios/{radio_id}/channels/{slot}")
+    async def channel_remove(radio_id: str, slot: int, messages: int = 0, who=admin):
+        radio_or_404(radio_id)
+        rows = await radios.clear_channel(radio_id, slot, bool(messages))
+        store.audit(who["name"], "channel removed", "%s slot %d" % (radio_id, slot))
+        return rows
+
+    @app.get("/api/radios/{radio_id}/channels/{slot}/members")
+    def channel_members(radio_id: str, slot: int, who=viewer):
+        return store.channel_members(radio_id, slot)
+
+    @app.get("/api/radios/{radio_id}/channels/{slot}/positions")
+    def channel_positions(radio_id: str, slot: int, who=viewer):
+        return store.channel_positions(radio_id, slot)
+
+    # ---- the key library
+    @app.get("/api/library")
+    def library_list(who=admin):
+        return library.list()
+
+    @app.post("/api/library")
+    def library_add(body: dict = Body(...), who=admin):
+        library.add(body.get("name"), body.get("key_b64"), body.get("notes") or "")
+        return library.list()
+
+    @app.get("/api/library/{lib_id}/share")
+    def library_share(lib_id: int, who=admin):
+        out = library.share(lib_id)
+        if out is None:
+            raise HTTPException(404, "Key library entry not found.")
+        store.audit(who["name"], "channel key shown as QR code", out["name"])
+        return out
+
+    @app.delete("/api/library/{lib_id}")
+    def library_remove(lib_id: int, who=admin):
+        library.remove(lib_id)
+        return {"ok": True}
+
+    # ---- across networks
+    @app.get("/api/bridges")
+    def bridges_list(who=viewer):
+        return bridges.list()
+
+    @app.post("/api/bridges")
+    async def bridge_add(body: dict = Body(...), who=admin):
+        b = await bridges.add(body.get("a"), body.get("b"), body.get("name") or "", body.get("per_minute") or 6)
+        store.audit(who["name"], "bridge added", "%s <-> %s" % (b["ends"][0]["radio"], b["ends"][1]["radio"]))
+        return b
+
+    @app.patch("/api/bridges/{bridge_id}")
+    def bridge_edit(bridge_id: int, body: dict = Body(...), who=admin):
+        return bridges.update(bridge_id, body)
+
+    @app.delete("/api/bridges/{bridge_id}")
+    def bridge_remove(bridge_id: int, who=admin):
+        bridges.remove(bridge_id)
+        return {"ok": True}
+
+    @app.get("/api/people")
+    def people(who=viewer):
+        return store.people()
+
+    @app.post("/api/people")
+    def person_add(body: dict = Body(...), who=operator):
+        if not (body.get("name") or "").strip():
+            raise HTTPException(400, "Enter a name for the person.")
+        store.add_person(body["name"].strip(), body.get("nodes") or ())
+        hub.publish(None, "people", None)
+        return store.people()
+
+    @app.patch("/api/people/{person_id}")
+    def person_edit(person_id: int, body: dict = Body(...), who=operator):
+        store.edit_person(person_id, **{k: body[k] for k in ("name", "color", "notes") if k in body})
+        store.link_person(person_id, body.get("add"), body.get("remove"))
+        hub.publish(None, "people", None)
+        return store.people()
+
+    @app.delete("/api/people/{person_id}")
+    def person_remove(person_id: int, who=operator):
+        store.remove_person(person_id)
+        hub.publish(None, "people", None)
+        return {"ok": True}
+
+    # ---- where the server is
+    @app.get("/api/location")
+    def location_get(who=viewer):
+        return location.view()
+
+    tz_cache = {}
+
+    @app.get("/api/timezone")
+    def timezone_here(who=viewer):
+        """The time zone at the server's position, looked up in a table kept on this machine (nothing is asked online)."""
+        fix = location.best
+        if not fix:
+            return {"zone": None, "why": "The server has no position."}
+        key = (round(fix["lat"], 1), round(fix["lon"], 1))
+        if key not in tz_cache:
+            try:
+                from timezonefinder import TimezoneFinder
+                tz_cache.setdefault("_finder", TimezoneFinder())
+                tz_cache[key] = tz_cache["_finder"].timezone_at(lat=fix["lat"], lng=fix["lon"])
+            except ImportError:
+                return {"zone": None, "why": "The time zone table (timezonefinder) is not installed on this server."}
+        return {"zone": tz_cache[key], "why": ""}
+
+    @app.put("/api/location")
+    async def location_put(body: dict = Body(...), who=admin):
+        """Set a fixed place ({lat, lon, alt, name}, or {fixed: null} to clear it), the order of the sources, or a source's settings."""
+        try:
+            location.configure(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "location settings changed")
+        return location.view()
+
+    @app.post("/api/location/offer")
+    async def location_offer(body: dict = Body(...), who=operator):
+        """NEW: a signed-in device offers its own position (used while fresh, if the browser source is on)."""
+        if not location.offer("browser", body.get("lat"), body.get("lon"), body.get("alt"), body.get("accuracy"), who=who["name"]):
+            raise HTTPException(400, "Invalid position.")
+        return {"ok": True, "in_use": bool(location.best and location.best["source"] == "browser")}
+
+    @app.post("/api/radios/{radio_id}/position")
+    async def radio_position(radio_id: str, body: dict = Body(...), who=admin):
+        """NEW: mode "once" writes the server's position to the radio now; "follow" keeps it set; "off" stops following."""
+        radio_or_404(radio_id)
+        mode = body.get("mode")
+        if mode not in ("once", "follow", "off"):
+            raise HTTPException(400, "Mode must be once, follow or off.")
+        if "blur_m" in body:
+            location.set_blur(radio_id, body.get("blur_m"))
+        location.set_follow(radio_id, mode == "follow")
+        if mode != "off":
+            try:
+                await location.write(radio_id)
+            except ValueError as e:
+                raise HTTPException(409, str(e))
+        hub.publish(None, "location", location.view())
+        return location.view()
+
+    # ---- routes, paper maps and map segments (NEW)
+    @app.post("/api/route")
+    async def route_plan(body: dict = Body(...), who=viewer):
+        """Plan a route through stops [[lon, lat, name?], ...]."""
+        return await maps.plan(body.get("stops") or [], body.get("profile") or "trekking", body.get("alt") or 0, body.get("nogos"))
+
+    @app.get("/api/routes")
+    def routes_list(who=viewer):
+        return maps.routes()
+
+    @app.post("/api/routes")
+    def route_save(body: dict = Body(...), who=operator):
+        return maps.route(maps.save_route(body, who["name"]))
+
+    @app.put("/api/routes/{route_id}")
+    def route_update(route_id: int, body: dict = Body(...), who=operator):
+        return maps.update_route(route_id, body, who["name"])
+
+    @app.post("/api/routes/from-planner")
+    async def route_from_planner(body: dict = Body(...), who=operator):
+        """Save what the planner page shows as a route, or as the new shape of a saved route (`id`)."""
+        parsed = parse_hash(body.get("hash"))
+        found = await maps.plan_as_planned(parsed)
+        row = dict(found, stops=parsed["stops"], profile=parsed["profile"], planner=parsed["planner"], name=body.get("name"))
+        if body.get("id"):
+            return maps.update_route(int(body["id"]), row, who["name"])
+        return maps.route(maps.save_route(row, who["name"]))
+
+    def route_or_404(route_id):
+        r = maps.route(route_id)
+        if not r:
+            raise HTTPException(404, "Route not found.")
+        return r
+
+    @app.get("/api/routes/{route_id}")
+    def route_get(route_id: int, format: str = "", who=viewer):
+        r = route_or_404(route_id)
+        if format in ("gpx", "kml"):
+            return Response((gpx if format == "gpx" else kml)(r), media_type="application/gpx+xml" if format == "gpx" else "application/vnd.google-earth.kml+xml",
+                            headers={"Content-Disposition": 'attachment; filename="route-%d.%s"' % (route_id, format)})
+        if format == "tak":
+            return Response(tak_package(r["name"], {"route.kml": kml(r).encode()}), media_type="application/zip",
+                            headers={"Content-Disposition": 'attachment; filename="route-%d-tak.zip"' % route_id})
+        return r
+
+    @app.post("/api/routes/{route_id}/send")
+    async def route_send(route_id: int, body: dict = Body(...), who=operator):
+        """NEW: share a route's stops as waypoints on a radio's channel, a few seconds apart."""
+        r = route_or_404(route_id)
+        radio_id = str(body.get("radio") or "")
+        radio_or_404(radio_id)
+        p = radios.proc(radio_id)
+        if "send_waypoint" not in (p.about.get("extras") or ()):
+            raise HTTPException(400, "This radio does not support waypoints.")
+        stops = r["stops"][:12]
+        if p.status["state"] != "connected":
+            raise RadioError("The radio is not connected.")
+
+        async def go():
+            for i, s in enumerate(stops):
+                name = (str(s[2]) if len(s) > 2 and s[2] else ("Start" if i == 0 else "Destination" if i == len(stops) - 1 else "Stop %d" % (i + 1)))[:29]
+                try:
+                    await p.call("send_waypoint", name=name, lat=s[1], lon=s[0], description=r["name"][:90], icon="🚩" if i in (0, len(stops) - 1) else "📍",
+                                 expire_hours=float(body.get("hours") or 48), channel=int(body.get("channel") or 0))
+                except RadioError:
+                    break
+                await asyncio.sleep(float(body.get("gap") or 4))
+
+        asyncio.get_running_loop().create_task(go())
+        return {"stops": len(stops), "more": max(0, len(r["stops"]) - len(stops))}
+
+    @app.delete("/api/routes/{route_id}")
+    def route_delete(route_id: int, who=operator):
+        maps.delete_route(route_id)
+        return {"ok": True}
+
+    @app.post("/api/print")
+    async def print_place(body: dict = Body(...), who=operator):
+        try:
+            return await maps.print_place(body)
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, "Provide a location (lat, lon) and a scale.")
+
+    @app.post("/api/routes/{route_id}/print")
+    async def print_route(route_id: int, body: dict = Body(default={}), who=operator):
+        return await maps.print_route(route_or_404(route_id), body)
+
+    @app.get("/api/print/jobs/{job_id}")
+    async def print_job(job_id: str, who=viewer):
+        return await maps.print_job(job_id)
+
+    @app.get("/api/print/files/{name}")
+    async def print_file(name: str, who=viewer):
+        return FileResponse(await maps.print_file(name), media_type="application/pdf", filename=name)
+
+    @app.get("/api/paper")
+    async def paper(who=viewer):
+        return await maps.paper_printers()
+
+    @app.post("/api/print/files/{name}/paper")
+    async def to_paper(name: str, body: dict = Body(...), who=operator):
+        out = await maps.to_paper(name, body.get("printer"), body.get("copies") or 1)
+        store.audit(who["name"], "map sent to a printer", "%s on %s" % (name, body.get("printer")))
+        return {"text": out}
+
+    @app.post("/api/exports")
+    async def export_start(body: dict = Body(...), who=operator):
+        return maps.start_export(body)
+
+    @app.get("/api/exports/jobs/{job_id}")
+    def export_job(job_id: str, who=viewer):
+        if job_id not in maps.jobs:
+            raise HTTPException(404, "Job not found.")
+        return maps.jobs[job_id]
+
+    @app.get("/api/exports")
+    def exports(who=viewer):
+        return maps.exports()
+
+    @app.get("/api/exports/{name}")
+    def export_get(name: str, package: str = "", who=viewer):
+        path = maps.export_path(name)
+        if package == "tak":
+            return Response(tak_package(name.rsplit(".", 1)[0], {name: path}), media_type="application/zip",
+                            headers={"Content-Disposition": 'attachment; filename="%s-tak.zip"' % name.rsplit(".", 1)[0]})
+        return FileResponse(path, filename=name)
+
+    @app.delete("/api/exports/{name}")
+    def export_delete(name: str, who=operator):
+        os.remove(maps.export_path(name))
+        return {"ok": True}
+
+    # ---- TAK gateway (NEW)
+    @app.get("/api/tak")
+    def tak_get(who=viewer):
+        return tak.view()
+
+    @app.put("/api/tak")
+    async def tak_put(body: dict = Body(...), who=admin):
+        try:
+            await tak.configure(body)
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "TAK gateway settings changed", ", ".join(sorted(body)))
+        return tak.view()
+
+    # ---- messages sent later or again and again (NEW)
+    @app.get("/api/scheduled")
+    def scheduled_list(who=viewer):
+        return scheduler.list()
+
+    @app.post("/api/scheduled")
+    def scheduled_add(body: dict = Body(...), who=operator):
+        return scheduler.add(body, who["name"])
+
+    @app.patch("/api/scheduled/{sid}")
+    def scheduled_edit(sid: int, body: dict = Body(...), who=operator):
+        return scheduler.update(sid, body)
+
+    @app.delete("/api/scheduled/{sid}")
+    def scheduled_remove(sid: int, who=operator):
+        return scheduler.remove(sid)
+
+    @app.get("/api/macros")
+    def macros_get(who=viewer):
+        """Ready-made lines for the chat box, shared by everyone."""
+        return store.pref("macros") or []
+
+    @app.put("/api/macros")
+    def macros_put(body: dict = Body(...), who=operator):
+        macros = [str(m).strip()[:200] for m in body.get("macros") or [] if str(m).strip()][:12]
+        store.set_pref("macros", macros)
+        hub.publish(None, "macros", macros)
+        return macros
+
+    @app.get("/api/macros/mine")
+    def macros_mine(who=viewer):
+        """This account's own quick responses."""
+        return store.pref("macros:" + who["name"]) or []
+
+    @app.put("/api/macros/mine")
+    def macros_mine_put(body: dict = Body(...), who=viewer):
+        mine = [str(m).strip()[:200] for m in body.get("macros") or [] if str(m).strip()][:30]
+        store.set_pref("macros:" + who["name"], mine)
+        return mine
+
+    @app.get("/api/tak/package")
+    def tak_package_get(name: str, who=admin):
+        """NEW: the data package one TAK device imports to connect over TLS: its own certificate and the settings."""
+        try:
+            data = tak.package(name)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "TAK device certificate issued", name)
+        return Response(data, media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="meshfu-%s.zip"' % name.replace(" ", "_")})
+
+    # ---- emergencies (NEW): MECP reports and the incident list
+    @app.get("/api/mecp")
+    def mecp_words(who=viewer):
+        return {"severities": mecp.WORDS["severities"], "categories": mecp.WORDS["categories"], "codes": mecp.WORDS["codes"], "limit": mecp.LIMIT, "source": mecp.WORDS["_source"]}
+
+    @app.get("/api/incidents")
+    def incidents_list(who=viewer):
+        return incidents.list()
+
+    @app.post("/api/radios/{radio_id}/mecp")
+    async def mecp_send(radio_id: str, body: dict = Body(...), who=operator):
+        radio_or_404(radio_id)
+        if body.get("position") and location.best:
+            body = dict(body, lat=location.best["lat"], lon=location.best["lon"])
+        try:
+            m = await incidents.report(radio_id, body)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "emergency report sent", m["text"][:120])
+        return m
+
+    @app.post("/api/incidents/{incident_id}/{action}")
+    async def incident_act(incident_id: int, action: str, who=operator):
+        try:
+            return await incidents.act(incident_id, action, who["name"])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    # ---- web hooks
+    @app.get("/api/hooks")
+    def hooks_list(who=admin):
+        return hooks.list()
+
+    @app.post("/api/hooks")
+    def hook_add(body: dict = Body(...), who=admin):
+        hooks.add(body)
+        return hooks.list()
+
+    @app.patch("/api/hooks/{hook_id}")
+    def hook_edit(hook_id: int, body: dict = Body(...), who=admin):
+        hooks.update(hook_id, body)
+        return hooks.list()
+
+    @app.delete("/api/hooks/{hook_id}")
+    def hook_remove(hook_id: int, who=admin):
+        hooks.remove(hook_id)
+        return {"ok": True}
+
+    @app.post("/api/hooks/{hook_id}/test")
+    async def hook_test(hook_id: int, who=admin):
+        return {"result": await hooks.test(hook_id)}
+
+    # ---- choices for the whole program
+    MINE = "#2e7d32"
+
+    def prefs_view():
+        return {"mine_color": store.pref("mine_color") or MINE, "mine_color_default": MINE, "home_icon": store.pref("home_icon") or "", "home_picture": store.pref("home_picture") or ""}
+
+    @app.get("/api/prefs")
+    def prefs(who=viewer):
+        return prefs_view()
+
+    @app.put("/api/prefs")
+    def prefs_set(body: dict = Body(...), who=admin):
+        import re
+        if "mine_color" in body:
+            if body["mine_color"] is not None and not re.fullmatch(r"#[0-9a-fA-F]{6}", str(body["mine_color"])):
+                raise HTTPException(400, "Enter the color as #rrggbb.")
+            store.set_pref("mine_color", body["mine_color"])
+        if "home_icon" in body:
+            store.set_pref("home_icon", str(body["home_icon"] or "")[:16])
+        if body.get("home_picture") is None and "home_picture" in body:
+            store.set_pref("home_picture", "")
+        if body.get("reset_mine"):
+            store._run("UPDATE nodes SET color=NULL WHERE owned=1")
+        hub.publish(None, "prefs", prefs_view())
+        return prefs_view()
+
+    @app.get("/api/export")
+    def export(format: str = "csv", radio: str | None = None, days: float | None = None, who=viewer):
+        rows = store.export(radio, days)
+        if format == "json":
+            return rows
+        import csv, io
+        cols = ["id", "radio_id", "t", "direction", "channel", "peer", "from_id", "from_name", "text", "ack", "snr", "hops", "relay", "via"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([("'" + str(r[c])) if isinstance(r[c], str) and r[c][:1] in "=+-@" else r[c] for c in cols])     # no formulas in a spreadsheet
+        return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="messages.csv"'})
+
+    @app.get("/api/radios/{radio_id}/packets")
+    def packets(radio_id: str, before: int | None = None, limit: int = 200, who=viewer):
+        """NEW: the packet log, newest first."""
+        radio_or_404(radio_id)
+        return store.packets(radio_id, before, limit)
+
+    # ---- USB transceivers and Bluetooth
+    @app.get("/api/sticks")
+    def sticks_view(who=viewer):
+        return sticks.view()
+
+    @app.post("/api/sticks/{serial}")
+    async def stick_assign(serial: str, body: dict = Body(...), who=admin):
+        rid = await sticks.assign(serial, str(body.get("protocol") or ""), str(body.get("label") or ""))
+        store.audit(who["name"], "transceiver switched", "%s to %s" % (serial, body.get("protocol")))
+        return radio_view(store.radio(rid))
+
+    @app.get("/api/ports")
+    def ports(who=admin):
+        """Serial devices on the server, by their stable names where there are any."""
+        out = []
+        by_id = "/dev/serial/by-id"
+        for name in sorted(os.listdir(by_id)) if os.path.isdir(by_id) else []:
+            out.append({"device": os.path.join(by_id, name), "real": os.path.realpath(os.path.join(by_id, name)), "name": name})
+        seen = {p["real"] for p in out}
+        for name in sorted(os.listdir("/dev")):
+            if name.startswith(("ttyUSB", "ttyACM")) and "/dev/" + name not in seen:
+                out.append({"device": "/dev/" + name, "real": "/dev/" + name, "name": name})
+        return out
+
+    def ble_used():
+        return {r["conn"].split("/")[0].lower(): r["label"] for r in store.radios()}
+
+    @app.get("/api/bluetooth")
+    def bluetooth_scan(seconds: float = 6, who=admin):
+        """Scan for mesh radios in Bluetooth range of the server. Takes as long as `seconds`."""
+        used = ble_used()
+        found = bluetooth.scan(max(2.0, min(seconds, 20.0)))
+        paired = {d["address"].upper() for d in bluetooth.status()["devices"] if d["paired"]}
+        for dev in found:
+            dev["used_by"] = used.get("ble:" + dev["address"].lower(), "")
+            dev["paired"] = dev["address"].upper() in paired
+        return {"devices": found}
+
+    @app.get("/api/bluetooth/status")
+    def bluetooth_status(who=viewer):
+        used = ble_used()
+        out = bluetooth.status()
+        for dev in out["devices"]:
+            dev["used_by"] = used.get("ble:" + dev["address"].lower(), "")
+        out["pairing"] = pairing.view()
+        return out
+
+    @app.post("/api/bluetooth/power")
+    def bluetooth_power(body: dict = Body(...), who=admin):
+        bluetooth.power(bool(body.get("on", True)))
+        return {"ok": True}
+
+    @app.post("/api/bluetooth/pair")
+    def bluetooth_pair(body: dict = Body(...), who=admin):
+        return {"pairing": pairing.start(body.get("address"), body.get("number"))}
+
+    @app.post("/api/bluetooth/pair/answer")
+    def bluetooth_answer(body: dict = Body(...), who=admin):
+        return {"pairing": pairing.answer(number=body.get("number"), confirm=body.get("confirm"))}
+
+    @app.delete("/api/bluetooth/pair")
+    def bluetooth_pair_stop(who=admin):
+        return {"pairing": pairing.cancel()}
+
+    @app.delete("/api/bluetooth/devices/{address}")
+    def bluetooth_forget(address: str, who=admin):
+        if "ble:" + address.lower() in ble_used():
+            raise RadioError("That radio is in use here. Remove it first.")
+        bluetooth.forget(address)
+        return {"ok": True}
+
+    # ---- the radio's own settings and buttons
+    @app.get("/api/radios/{radio_id}/settings")
+    async def settings(radio_id: str, who=admin):
+        radio_or_404(radio_id)
+        return await radios.proc(radio_id).call("settings", timeout=60)
+
+    @app.put("/api/radios/{radio_id}/settings")
+    async def settings_write(radio_id: str, body: dict = Body(...), who=admin):
+        radio_or_404(radio_id)
+        done = await radios.proc(radio_id).call("set_settings", timeout=120, values=body.get("values") or {})
+        store.audit(who["name"], "radio settings saved", "%s: %s" % (radio_id, ", ".join(done)))
+        if any("channel" in d for d in done):
+            await radios.channels_fresh(radio_id)
+        return {"done": done}
+
+    @app.post("/api/radios/{radio_id}/action")
+    async def action(radio_id: str, body: dict = Body(...), who=admin):
+        radio_or_404(radio_id)
+        text = await radios.proc(radio_id).call("action", name=body.get("name"))
+        store.audit(who["name"], "radio action", "%s: %s" % (radio_id, body.get("name")))
+        return {"text": text}
+
+    @app.post("/api/radios/{radio_id}/nodes/{node_id}/tool")
+    async def node_tool(radio_id: str, node_id: str, body: dict = Body(...), who=operator):
+        radio_or_404(radio_id)
+        radios.gate.ok(radio_id, False)          # counted against the radio's airtime, never refused for a person
+        return {"text": await radios.proc(radio_id).call("node_tool", name=body.get("name"), node_id=node_id)}
+
+    @app.get("/api/answers")
+    def answers_list(who=viewer):
+        return list(answers)
+
+    @app.delete("/api/answers")
+    def answers_clear(who=operator):
+        answers.clear()
+        hub.publish(None, "answers", None)
+        return {"ok": True}
+
+    @app.post("/api/radios/{radio_id}/contacts")
+    async def contact_add(radio_id: str, body: dict = Body(...), who=operator):
+        radio_or_404(radio_id)
+        return {"text": await radios.proc(radio_id).call("import_contact", text=body.get("card"))}
+
+    @app.get("/api/radios/{radio_id}/card")
+    async def card(radio_id: str, who=viewer):
+        radio_or_404(radio_id)
+        return {"card": await radios.proc(radio_id).call("export_card")}
+
+    # ---- backup and restore
+    FILE_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.json$")
+
+    def backup_path(fname):
+        p = os.path.join(cfg.backup_dir, fname or "")
+        if not FILE_OK.match(fname or "") or not os.path.isfile(p):
+            raise HTTPException(404, "Backup not found.")
+        return p
+
+    @app.post("/api/radios/{radio_id}/backups")
+    async def backup_make(radio_id: str, body: dict = Body(default={}), who=admin):
+        r = radio_or_404(radio_id)
+        snap = await radios.proc(radio_id).call("snapshot", timeout=150, with_private_key=bool(body.get("private_key")))
+        snap.update(protocol=r["protocol"], radio_id=radio_id, label=r["label"], t=time.time())
+        os.makedirs(cfg.backup_dir, mode=0o700, exist_ok=True)
+        fname = "%s-%s%s.json" % (radio_id, time.strftime("%Y%m%d-%H%M%S"), "-with-key" if snap.get("has_private_key") else "")
+        fd = os.open(os.path.join(cfg.backup_dir, fname), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)      # it holds channel keys
+        with os.fdopen(fd, "w") as f:
+            json.dump(snap, f)
+        store.audit(who["name"], "backup created", fname)
+        return {"file": fname}
+
+    @app.get("/api/backups")
+    def backups(who=admin):
+        out = []
+        for fname in sorted(os.listdir(cfg.backup_dir), reverse=True) if os.path.isdir(cfg.backup_dir) else []:
+            if FILE_OK.match(fname):
+                try:
+                    snap = json.load(open(os.path.join(cfg.backup_dir, fname)))
+                except (OSError, ValueError):
+                    continue
+                out.append({"file": fname, "protocol": snap.get("protocol"), "radio_id": snap.get("radio_id"), "label": snap.get("label"), "name": snap.get("name"),
+                            "t": snap.get("t"), "has_private_key": bool(snap.get("has_private_key")), "channels": len(snap.get("channels") or [])})
+        return out
+
+    @app.get("/api/backups/{fname}")
+    def backup_get(fname: str, who=admin):
+        store.audit(who["name"], "backup downloaded", fname)
+        return Response(open(backup_path(fname), "rb").read(), media_type="application/json", headers={"Content-Disposition": 'attachment; filename="%s"' % fname})
+
+    @app.delete("/api/backups/{fname}")
+    def backup_delete(fname: str, who=admin):
+        os.remove(backup_path(fname))
+        return {"ok": True}
+
+    @app.post("/api/radios/{radio_id}/restore")
+    async def restore(radio_id: str, body: dict = Body(...), who=admin):
+        r = radio_or_404(radio_id)
+        snap = json.load(open(backup_path(body.get("file"))))
+        if snap.get("protocol") != r["protocol"]:
+            raise HTTPException(400, "That backup is for a %s radio." % snap.get("protocol"))
+        offered = {b[0] for b in radios.proc(radio_id).about.get("backup_parts") or ()}
+        parts = [p for p in body.get("parts") or [] if p in offered]
+        if not parts:
+            raise HTTPException(400, "Choose what to restore: " + ", ".join(sorted(offered)))
+        done = await radios.proc(radio_id).call("restore", timeout=330, snap=snap, parts=parts)
+        store.audit(who["name"], "restore", "%s from %s: %s" % (radio_id, body.get("file"), ", ".join(done)))
+        try:
+            await radios.channels_fresh(radio_id)
+        except RadioError:
+            pass                                 # the radio may be restarting
+        hub.publish(radio_id, "channels", None)
+        return {"done": done}
+
+    # ---- waypoints, and a driver's further abilities (NEW)
+    @app.get("/api/waypoints")
+    def waypoints(who=viewer):
+        return store.waypoints()
+
+    @app.post("/api/radios/{radio_id}/waypoints")
+    async def waypoint_send(radio_id: str, body: dict = Body(...), who=operator):
+        radio_or_404(radio_id)
+        radios.gate.ok(radio_id, False)
+        return await radios.proc(radio_id).call("send_waypoint", **{k: body[k] for k in ("name", "lat", "lon", "description", "icon", "expire_hours", "channel", "wp_id") if k in body})
+
+    @app.delete("/api/radios/{radio_id}/waypoints/{wp_id}")
+    async def waypoint_delete(radio_id: str, wp_id: str, channel: int = 0, who=operator):
+        radio_or_404(radio_id)
+        await radios.proc(radio_id).call("delete_waypoint", wp_id=wp_id, channel=channel)
+        return {"ok": True}
+
+    # ---- files, on radios that carry them (Reticulum)
+    def files_radio(radio_id):
+        radio_or_404(radio_id)
+        p = radios.proc(radio_id)
+        if "files" not in (p.about.get("extras") or ()):
+            raise HTTPException(400, "This type of radio does not support file transfer.")
+        return p
+
+    @app.get("/api/radios/{radio_id}/files")
+    async def files_list(radio_id: str, who=viewer):
+        return await files_radio(radio_id).call("files")
+
+    @app.post("/api/radios/{radio_id}/files")
+    async def files_send(radio_id: str, body: dict = Body(...), who=operator):
+        files_radio(radio_id)
+        return await radios.send_file(radio_id, str(body.get("peer") or ""), str(body.get("name") or "file"), str(body.get("data_b64") or ""), str(body.get("text") or ""))
+
+    @app.get("/api/radios/{radio_id}/files/{file_id}")
+    async def files_get(radio_id: str, file_id: str, who=viewer):
+        import base64
+        f = await files_radio(radio_id).call("file", file_id=file_id)
+        # always handed over as a download, never shown by the browser: a received file is not to be trusted
+        return Response(base64.b64decode(f["data_b64"]), media_type="application/octet-stream",
+                        headers={"Content-Disposition": 'attachment; filename="%s"' % f["name"].replace('"', "_"), "X-Content-Type-Options": "nosniff"})
+
+    @app.delete("/api/radios/{radio_id}/files/{file_id}")
+    async def files_forget(radio_id: str, file_id: str, who=operator):
+        await files_radio(radio_id).call("forget_file", file_id=file_id)
+        return {"ok": True}
+
+    @app.post("/api/radios/{radio_id}/call")
+    async def radio_call(radio_id: str, body: dict = Body(...), who=operator):
+        """One of the driver's further abilities, as listed in the radio's `about.extras` (a repeater's sign-in, state and command line, a store-and-forward catch-up...)."""
+        radio_or_404(radio_id)
+        p = radios.proc(radio_id)
+        method = str(body.get("method") or "")
+        if method not in (p.about.get("extras") or ()):
+            raise HTTPException(400, "This radio does not support that.")
+        if method in ("remote_command", "remote_login", "flood_scope", "sync_time", "remote_settings", "remote_set", "remote_action") and rank(who["role"]) < rank("admin"):
+            raise HTTPException(403, "This requires the admin role.")
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        out = await p.call(method, timeout=90, **args)
+        if method in ("remote_set", "remote_action"):
+            store.audit(who["name"], "remote node changed via a radio", "%s %s: %s" % (radio_id, str(args.get("node_id"))[:12], method + " " + str(args.get("section") or args.get("name") or "")))
+        if method == "remote_command":
+            store.audit(who["name"], "command sent to a repeater", "%s %s: %s" % (radio_id, str(args.get("node_id"))[:12], str(args.get("command"))[:80]))
+        return {"result": out}
+
+    # ---- what the packet log says (NEW)
+    def my_id(radio_id):
+        p = host.get(radio_id)
+        return (p.status.get("me") or {}).get("id") if p else None
+
+    @app.get("/api/radios/{radio_id}/stats")
+    def radio_stats(radio_id: str, hours: int = 24, who=viewer):
+        radio_or_404(radio_id)
+        return diagnostics.stats(store, radio_id, max(1, min(hours, 168)))
+
+    @app.get("/api/radios/{radio_id}/findings")
+    def radio_findings(radio_id: str, hours: int = 24, who=viewer):
+        radio_or_404(radio_id)
+        return diagnostics.findings(store, radio_id, max(1, min(hours, 168)), my_id(radio_id))
+
+    @app.get("/api/radios/{radio_id}/graph")
+    def radio_graph(radio_id: str, hours: int = 24, who=viewer):
+        radio_or_404(radio_id)
+        return diagnostics.graph(store, radio_id, max(1, min(hours, 168)), my_id(radio_id))
+
+    # ---- nodes
+    @app.get("/api/nodes")
+    def nodes_all(who=viewer):
+        return {"nodes": store.nodes(), "me": {rid: p.status["me"] for rid, p in host.radios.items()}}
+
+    @app.get("/api/radios/{radio_id}/nodes")
+    def nodes(radio_id: str, who=viewer):
+        radio_or_404(radio_id)
+        return store.nodes(radio_id)
+
+    @app.patch("/api/radios/{radio_id}/nodes/{node_id}")
+    def node_edit(radio_id: str, node_id: str, body: dict = Body(...), who=operator):
+        if not store.node(radio_id, node_id):
+            raise HTTPException(404, "Node not found.")
+        fields = {k: body[k] for k in ("nickname", "color", "notes", "owned", "person_id") if k in body}
+        if "team" in body:
+            fields["team"] = 1 if body["team"] else 0
+        if "tags" in body:                       # any number of short labels, standard or the person's own
+            tags = []
+            for t in body["tags"] if isinstance(body["tags"], list) else []:
+                t = " ".join(str(t).split())[:24]
+                if t and t.lower() not in [x.lower() for x in tags]:
+                    tags.append(t)
+            fields["tags"] = json.dumps(tags[:12]) if tags else None
+        if "icon" in body:
+            fields["icon"] = (str(body["icon"])[:16] or None) if body["icon"] else None
+        if "pin" in body:
+            pin = body["pin"] or {}
+            fields["pin_lat"], fields["pin_lon"] = pin.get("lat"), pin.get("lon")
+        n = store.edit_node(radio_id, node_id, **fields)
+        hub.publish(radio_id, "node", n)
+        return n
+
+    # ---- pictures for nodes and the home base (core/pictures.py)
+    @app.post("/api/radios/{radio_id}/nodes/{node_id}/picture")
+    async def node_picture(radio_id: str, node_id: str, request: Request, who=operator):
+        if not store.node(radio_id, node_id):
+            raise HTTPException(404, "Node not found.")
+        try:
+            name = pictures.save(cfg.data_dir, await request.body())
+        except pictures.PictureError as e:
+            raise HTTPException(400, str(e))
+        n = store.edit_node(radio_id, node_id, picture=name)
+        hub.publish(radio_id, "node", n)
+        return n
+
+    @app.delete("/api/radios/{radio_id}/nodes/{node_id}/picture")
+    def node_picture_remove(radio_id: str, node_id: str, who=operator):
+        n = store.edit_node(radio_id, node_id, picture=None)
+        hub.publish(radio_id, "node", n)
+        return n
+
+    @app.post("/api/home/picture")
+    async def home_picture(request: Request, who=admin):
+        try:
+            store.set_pref("home_picture", pictures.save(cfg.data_dir, await request.body()))
+        except pictures.PictureError as e:
+            raise HTTPException(400, str(e))
+        hub.publish(None, "prefs", prefs_view())
+        return prefs_view()
+
+    @app.get("/api/pictures/{name}")
+    def picture_get(name: str, who=viewer):
+        p = pictures.path(cfg.data_dir, name)
+        if not p:
+            raise HTTPException(404, "Picture not found.")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+    @app.delete("/api/radios/{radio_id}/nodes/{node_id}")
+    async def node_forget(radio_id: str, node_id: str, radio: int = 0, who=operator):
+        """Forget a node; with radio=1 also drop it from the radio's own list."""
+        if radio:
+            await radios.proc(radio_id).call("forget_node", node_id=node_id)
+        store.forget_node(radio_id, node_id)
+        hub.publish(radio_id, "node_gone", {"node_id": node_id})
+        return {"ok": True}
+
+    @app.post("/api/radios/{radio_id}/nodes/cleanup")
+    def nodes_cleanup(radio_id: str, body: dict = Body(...), who=operator):
+        """Forget nodes not heard for that many days, except any the user marked (a name, a note, a color, a pin, one of mine, a person)."""
+        days = float(body.get("days") or 0)
+        if days < 1:
+            raise HTTPException(400, "Enter a number of days, 1 or more.")
+        old = [n["node_id"] for n in store.nodes(radio_id) if (n["last_heard"] or 0) < time.time() - days * 86400
+               and not (n["nickname"] or n["notes"] or n["color"] or n["owned"] or n["pin_lat"] is not None or n["person_id"])]
+        if not body.get("dry_run"):
+            for nid in old:
+                store.forget_node(radio_id, nid)
+                hub.publish(radio_id, "node_gone", {"node_id": nid})
+        return {"count": len(old), "dry_run": bool(body.get("dry_run"))}
+
+    @app.get("/api/radios/{radio_id}/nodes/{node_id}/history")
+    def node_history(radio_id: str, node_id: str, hours: float = 168, who=viewer):
+        return store.history(radio_id, node_id, hours)
+
+    @app.get("/api/radios/{radio_id}/tracks")
+    def tracks(radio_id: str, hours: float = 24, node_id: str | None = None, who=viewer):
+        return store.tracks(radio_id, hours, node_id)
+
+    # ---- messages
+    @app.get("/api/threads")
+    def threads(radio: str | None = None, who=viewer):
+        return store.threads(radio)
+
+    @app.get("/api/radios/{radio_id}/messages")
+    def messages(radio_id: str, channel: int = 0, peer: str | None = None, before: int | None = None, limit: int = 200, who=viewer):
+        radio_or_404(radio_id)
+        return store.messages(radio_id, channel, peer, before, limit)
+
+    @app.post("/api/radios/{radio_id}/messages")
+    async def send(radio_id: str, body: dict = Body(...), who=operator):
+        radio_or_404(radio_id)
+        text = (body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "Nothing to send.")
+        peer, channel = body.get("peer"), int(body.get("channel") or 0)
+        return await radios.send_text(radio_id, text, channel=channel, peer=peer, reply_to=body.get("reply_to"), emoji=bool(body.get("emoji")))
+
+    @app.post("/api/radios/{radio_id}/seen")
+    def seen(radio_id: str, body: dict = Body(...), who=viewer):
+        store.mark_seen(radio_id, body.get("channel"), body.get("peer"))
+        hub.publish(radio_id, "seen", {"channel": body.get("channel"), "peer": body.get("peer")})
+        return {"ok": True}
+
+    @app.delete("/api/radios/{radio_id}/messages")
+    def messages_delete(radio_id: str, channel: int | None = None, peer: str | None = None, who=operator):
+        n = store.delete_messages(radio_id, channel, peer)
+        hub.publish(radio_id, "cleared", {"channel": channel, "peer": peer})
+        return {"deleted": n}
+
+    @app.get("/api/search")
+    def search(q: str, radio: str | None = None, who=viewer):
+        return store.search(q, radio) if q.strip() else []
+
+    # ---- live events
+    @app.websocket("/ws")
+    async def ws(sock: WebSocket):
+        if not same_site(sock) or not auth.who(token_of(sock)):
+            await sock.close(1008)
+            return
+        await sock.accept()
+        q = asyncio.Queue(maxsize=500)
+        q.dropped = False
+        hub.clients.add(q)
+        try:
+            for rid, p in host.radios.items():
+                await sock.send_text(json.dumps({"radio": rid, "kind": "status", "data": p.status, "t": time.time()}))
+            while not q.dropped:
+                await sock.send_text(await q.get())
+            await sock.close(1013)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            hub.clients.discard(q)
+
+    # ---- the server parts of the built-in plugins answer only while their plugin is switched on
+    PARTS = (("/api/route", "plan"), ("/api/print", "plan"), ("/api/exports", "plan"), ("/api/paper", "plan"), ("/api/weather", "weather"), ("/api/wardrive", "wardrive"), ("/api/stress", "stress"), ("/api/translate", "translate"), ("/api/telemetry", "telemetry"), ("/api/board", "board"), ("/api/resources", "resources"), ("/api/automation", "automation"), ("/api/public", "public"), ("/api/games/tictactoe", "tictactoe"), ("/api/games/checkers", "checkers"), ("/api/games/chess", "chess"), ("/api/irc", "irc"), ("/api/feed", "feed"), ("/api/takadmin", "takadmin"), ("/api/otsadmin", "otsadmin"), ("/api/ftsadmin", "ftsadmin"), ("/api/voice", "voice"), ("/api/video", "video"), ("/api/takstress", "takstress"), ("/api/takserver", "takserver"), ("/api/coverage", "coverage"))
+
+    @app.middleware("http")
+    async def plugin_parts(request: Request, call_next):
+        path = request.url.path
+        for prefix, pid in PARTS:
+            if path.startswith(prefix) and (len(path) == len(prefix) or path[len(prefix)] in "/s") and not plugins.on(pid):
+                return JSONResponse({"detail": "The plugin \"%s\" is disabled." % pid}, status_code=404)
+        return await call_next(request)
+
+    # ---- languages: files of sentences, shipped in meshfu/lang/ or added in <data folder>/lang/ (the page is written in US English)
+    LANG_DIRS = (os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lang"), os.path.join(cfg.data_dir, "lang"))
+
+    def lang_file(code):
+        if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?", code or ""):
+            return None
+        for folder in reversed(LANG_DIRS):               # one added on this server stands in for the one that ships
+            path = os.path.join(folder, code + ".json")
+            if os.path.isfile(path) and os.path.getsize(path) < 2 * 1024 * 1024:
+                return path
+        return None
+
+    @app.get("/api/lang")
+    def lang_list():
+        """The languages on offer. No sign-in: the sign-in page is in a language too."""
+        out = {"en-US": "English (United States)"}
+        for folder in LANG_DIRS:
+            for n in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+                code = n[:-5]
+                if n.endswith(".json") and lang_file(code):
+                    try:
+                        with open(lang_file(code), encoding="utf-8") as fh:
+                            out[code] = str(json.load(fh).get("_name") or code)[:60]
+                    except (OSError, ValueError):
+                        pass
+        return [{"code": k, "name": v} for k, v in out.items()]
+
+    @app.get("/api/lang/{code}")
+    def lang_words(code: str):
+        path = lang_file(code)
+        if not path:
+            raise HTTPException(404, "That language is not available on this server.")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return {k: v for k, v in json.load(fh).items() if isinstance(k, str) and isinstance(v, str) and not k.startswith("_")}
+        except (OSError, ValueError):
+            raise HTTPException(404, "That language file cannot be read.")
+
+    # ---- the Wardrive plugin (services/wardrive.py)
+    @app.get("/api/wardrive")
+    def wardrive_view(who=viewer):
+        return wardrive.view()
+
+    @app.post("/api/wardrive")
+    def wardrive_set(body: dict = Body(...), who=operator):
+        out = wardrive.set(bool(body.get("on")), body.get("name"))
+        store.audit(who["name"], "wardrive session " + ("started" if out["on"] else "stopped"), str(out.get("session") or ""))
+        hub.publish(None, "wardrive", None)
+        return out
+
+    @app.get("/api/wardrive/points")
+    def wardrive_points(session: str | None = None, format: str = "geojson", who=viewer):
+        if format == "csv":
+            return Response(wardrive.csv(session), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="wardrive.csv"'})
+        return wardrive.geojson(session)
+
+    @app.delete("/api/wardrive")
+    def wardrive_remove(session: str, who=operator):
+        wardrive.remove(session)
+        store.audit(who["name"], "wardrive session deleted", session)
+        return wardrive.view()
+
+    # ---- the Network stress test plugin (services/stress.py)
+    @app.get("/api/stress")
+    def stress_view(who=viewer):
+        return stress.view()
+
+    @app.post("/api/stress")
+    async def stress_start(body: dict = Body(...), who=operator):
+        try:
+            return stress.start(body, who["name"])
+        except StressError as e:
+            raise HTTPException(400, str(e))
+
+    @app.delete("/api/stress")
+    def stress_stop(who=operator):
+        return stress.stop()
+
+    # ---- diagnostics of the server itself, for the Monitor page
+    started_at = time.time()
+
+    @app.get("/api/diagnostics")
+    def diagnostics_system(who=viewer):
+        import platform, shutil, sys
+        from ..drivers.host import proc_use
+        now = time.time()
+        rad = []
+        for r in store.radios():
+            p = host.get(r["id"])
+            last = store._one("SELECT MAX(t) AS t FROM packets WHERE radio_id=?", (r["id"],))["t"]
+            recent = store._one("SELECT COUNT(*) AS n, SUM(dir='tx') AS tx FROM packets WHERE radio_id=? AND t>=?", (r["id"], now - 300))
+            use = proc_use(p.proc.pid) if p is not None and getattr(p, "proc", None) is not None and p.proc.returncode is None else None
+            rad.append({"id": r["id"], "label": r.get("label") or r["id"], "protocol": r["protocol"], "state": (p.status if p else {}).get("state"), "error": (p.status if p else {}).get("error"),
+                        "restarts": p.restarts if p else 0, "connected_for_s": int(now - p.status["connected_at"]) if p and p.status.get("connected_at") and p.status.get("state") == "connected" else None,
+                        "last_packet_s": None if last is None else int(now - last), "packets_5min": recent["n"] or 0, "sent_5min": recent["tx"] or 0, "process": use,
+                        "nodes": store._one("SELECT COUNT(*) AS n FROM nodes WHERE radio_id=?", (r["id"],))["n"]})
+        tables = {t: store._one("SELECT COUNT(*) AS n FROM %s" % t)["n"] for t in ("packets", "messages", "nodes", "positions", "metrics", "audit")}
+        disk = shutil.disk_usage(cfg.data_dir)
+        db_bytes = sum(os.path.getsize(cfg.db_path + ext) for ext in ("", "-wal") if os.path.exists(cfg.db_path + ext))
+        fix = location.best
+        checks = []
+        if dark["on"]:
+            checks.append({"level": "info", "text": "MeshFu is dark: no radio is connected and nothing is fetched from outside."})
+        for x in rad:
+            if x["state"] == "error":
+                checks.append({"level": "bad", "text": "%s: %s" % (x["label"], x["error"] or "connection error")})
+            elif x["state"] == "connected" and x["last_packet_s"] is not None and x["last_packet_s"] > 1800:
+                checks.append({"level": "warn", "text": "%s is connected but has heard nothing for %d minutes." % (x["label"], x["last_packet_s"] // 60)})
+            if x["restarts"] > 3:
+                checks.append({"level": "warn", "text": "%s: its driver has restarted %d times since the server started." % (x["label"], x["restarts"])})
+        if disk.free < 1024 ** 3:
+            checks.append({"level": "bad", "text": "Less than 1 GB of disk space is free in the data folder."})
+        if not fix:
+            checks.append({"level": "info", "text": "The server has no position. Distance-based features and wardriving need one."})
+        return {"version": __version__, "python": platform.python_version(), "system": platform.system() + " " + platform.machine(), "uptime_s": int(now - started_at), "https": bool(cfg.tls_cert),
+                "pages_open": len(hub.clients), "radios": rad, "tables": tables, "database_bytes": db_bytes, "disk_free_bytes": disk.free, "disk_total_bytes": disk.total,
+                "tile_cache": layers.cache_size(), "dark": dark["on"], "position": {"source": fix.get("source"), "age_s": int(now - (fix.get("t") or now))} if fix else None,
+                "plugins_enabled": sum(1 for p in plugins.list() if p["enabled"]), "schema": store.version(), "checks": checks}
+
+    # ---- the server's own settings and upkeep (services/upkeep.py)
+    app.state.upkeep = upkeep
+
+    def about_view():
+        return upkeep.about(__version__, page_build(), API_LEVEL, started_at)
+
+    @app.get("/api/upkeep")
+    def upkeep_get(who=viewer):
+        return dict(upkeep.view(), protocols={k: v for k, v in PROTOCOLS.items() if k != "demo" or cfg.demo}, counts=upkeep.counts()) if who["role"] == "admin" else upkeep.public()
+
+    @app.put("/api/upkeep")
+    async def upkeep_set(body: dict = Body(...), who=admin):
+        try:
+            on, off = upkeep.configure(body, [k for k in PROTOCOLS if k != "demo" or cfg.demo])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        await kinds_apply(on, off)
+        store.audit(who["name"], "server settings saved", ", ".join(sorted(k for k in body if k in upkeep.conf))[:200])
+        return upkeep_get(who)
+
+    def kinds_view():
+        return upkeep.kinds({k: v for k, v in PROTOCOLS.items() if k != "demo" or cfg.demo})
+
+    async def kinds_apply(on, off):
+        for r in store.radios():
+            p = host.get(r["id"])
+            if p is None:
+                continue
+            if r["protocol"] in off:
+                await p.stop()
+            elif r["protocol"] in on and r["enabled"] and not dark["on"]:
+                p.start()
+        if on or off:
+            hub.publish(None, "radios", None)
+
+    @app.get("/api/kinds")
+    def kinds_get(who=viewer):
+        return kinds_view()
+
+    @app.post("/api/kinds/{kind}")
+    async def kinds_on(kind: str, body: dict = Body(default={}), who=admin):
+        """Switch a kind of radio on. A kind with conditions of use needs {"accept": true}."""
+        if kind not in PROTOCOLS or (kind == "demo" and not cfg.demo):
+            raise HTTPException(404, "Unknown kind of radio.")
+        try:
+            on, off = upkeep.configure({"protocols_on": sorted(set(upkeep.conf["protocols_on"]) | {kind}), "accept": [kind] if body.get("accept") else []}, list(PROTOCOLS))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        await kinds_apply(on, off)
+        store.audit(who["name"], "kind of radio switched on", kind + (" (its conditions of use accepted)" if body.get("accept") else ""))
+        return kinds_view()
+
+    @app.delete("/api/kinds/{kind}")
+    async def kinds_off(kind: str, who=admin):
+        if kind not in PROTOCOLS:
+            raise HTTPException(404, "Unknown kind of radio.")
+        on, off = upkeep.configure({"protocols_on": sorted(set(upkeep.conf["protocols_on"]) - {kind})}, list(PROTOCOLS))
+        await kinds_apply(on, off)
+        store.audit(who["name"], "kind of radio switched off", kind)
+        return kinds_view()
+
+    @app.get("/api/upkeep/log")
+    def upkeep_log(after: int = 0, level: str = "debug", who=admin):
+        return upkeep.log(after, level)
+
+    @app.get("/api/upkeep/log.txt")
+    def upkeep_log_text(who=admin):
+        return Response(upkeep.log_text(), media_type="text/plain", headers={"Content-Disposition": 'attachment; filename="meshfu-log-%s.txt"' % time.strftime("%Y%m%d-%H%M")})
+
+    @app.get("/api/upkeep/alerts")
+    def upkeep_alerts(who=viewer):
+        return list(upkeep.alerts)
+
+    @app.post("/api/upkeep/tidy")
+    def upkeep_tidy(body: dict = Body(...), who=admin):
+        out = upkeep.tidy(dry_run=bool(body.get("dry_run")))
+        if not out["dry_run"]:
+            store.audit(who["name"], "retention applied", json.dumps({k: v for k, v in out.items() if k != "dry_run"}))
+        return out
+
+    @app.get("/api/upkeep/about")
+    def upkeep_about(who=viewer):
+        return about_view()
+
+    @app.get("/api/upkeep/licenses")
+    def upkeep_licenses(who=viewer):
+        from .. import licenses
+        return licenses.summary()
+
+    @app.get("/api/upkeep/licenses.txt")
+    def upkeep_licenses_text(who=viewer):
+        from .. import licenses
+        return Response(licenses.notices(), media_type="text/plain; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="meshfu-licenses-and-notices.txt"'})
+
+    @app.get("/api/upkeep/export")
+    def upkeep_export(days: float | None = None, who=admin):
+        store.audit(who["name"], "data exported", "nodes, people and messages")
+        return Response(json.dumps(upkeep.export(days), default=str), media_type="application/json",
+                        headers={"Content-Disposition": 'attachment; filename="meshfu-export-%s.json"' % time.strftime("%Y%m%d-%H%M")})
+
+    @app.post("/api/upkeep/merge")
+    async def upkeep_merge(request: Request, who=admin):
+        raw = await request.body()
+        if len(raw) > 512 * 1024 ** 2:
+            raise HTTPException(413, "That file is larger than 512 MB.")
+        try:
+            out = await asyncio.get_running_loop().run_in_executor(None, lambda: upkeep.merge(json.loads(raw)))
+        except ValueError as e:
+            raise HTTPException(400, str(e) if "MeshFu" in str(e) else "That is not a MeshFu export file.")
+        store.audit(who["name"], "data merged", json.dumps({k: v for k, v in out.items() if k != "radios"}))
+        hub.publish(None, "people", None)
+        return out
+
+    @app.get("/api/upkeep/snapshot")
+    def upkeep_snapshot(who=admin):
+        return Response(json.dumps(upkeep.snapshot(about_view()), indent=1, default=str), media_type="application/json",
+                        headers={"Content-Disposition": 'attachment; filename="meshfu-snapshot-%s.json"' % time.strftime("%Y%m%d-%H%M")})
+
+    @app.get("/api/upkeep/bundle")
+    def upkeep_bundle(who=admin):
+        store.audit(who["name"], "support bundle downloaded", "")
+        return Response(upkeep.bundle(about_view()), media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="meshfu-support-%s.zip"' % time.strftime("%Y%m%d-%H%M")})
+
+    @app.post("/api/upkeep/clear")
+    def upkeep_clear(body: dict = Body(...), who=admin):
+        what, radio_id = str(body.get("what") or ""), body.get("radio") or None
+        if what not in CLEARS:
+            raise HTTPException(400, "Unknown kind of data.")
+        if body.get("confirm") != "DELETE":
+            raise HTTPException(400, "Type DELETE to confirm.")
+        if radio_id:
+            radio_or_404(radio_id)
+        n = upkeep.clear(what, radio_id)
+        store.audit(who["name"], "data cleared", "%s%s: %d rows" % (what, (" of " + radio_id) if radio_id else "", n))
+        for kind in ("people", "incidents", "waypoints", "cleared"):
+            hub.publish(radio_id if kind == "cleared" else None, kind, None)
+        return {"rows": n, "counts": upkeep.counts()}
+
+    @app.get("/api/incidents.csv")
+    def incidents_csv(who=viewer):
+        import csv, io
+        cols = ["id", "t", "radio_id", "channel", "peer", "from_id", "from_name", "mine", "severity", "codes", "words", "text", "pax", "lat", "lon", "drill", "state", "acks", "last_t", "note"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(cols)
+        for r in store._all("SELECT * FROM incidents ORDER BY t"):
+            r = dict(r, t=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["t"] or 0)), last_t=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["last_t"] or 0)))
+            w.writerow([("'" + str(r[c])) if isinstance(r[c], str) and r[c][:1] in "=+-@" else r[c] for c in cols])
+        return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="incidents.csv"'})
+
+    @app.get("/api/radios/{radio_id}/rf")
+    def radio_rf(radio_id: str, hours: float = 24, who=viewer):
+        radio_or_404(radio_id)
+        return diagnostics.rf(store, radio_id, max(1, min(hours, 168)), my_id(radio_id))
+
+    # ---- the Translation plugin (services/translate.py): on this machine, nothing leaves it
+    @app.get("/api/translate")
+    def translate_status(who=viewer):
+        return translate.status()
+
+    @app.post("/api/translate")
+    async def translate_text(body: dict = Body(...), who=viewer):
+        to = str(body.get("to") or "en")[:3].lower()
+        try:
+            return await asyncio.to_thread(translate.translate, body.get("text"), to, body.get("from") or None)
+        except TranslateError as e:
+            raise HTTPException(400, str(e))
+        except ImportError:
+            raise HTTPException(503, "The translation engine is not installed on this server.")
+
+    # ---- the TAK Server plugin (services/takserver.py): MeshFu as a user of a standard TAK Server
+    async def ts(fn, *a, **k):
+        if dark["on"]:
+            raise HTTPException(503, "MeshFu is dark: nothing is sent to the TAK Server.")
+        try:
+            return await takserver.run(fn, *a, **k)
+        except TakServerError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/takserver")
+    def takserver_view(who=viewer):
+        return dict(takserver.view(), stream=tak.view()["relay"], stream_note=tak.note.get("relay", ""))
+
+    @app.put("/api/takserver")
+    async def takserver_set(body: dict = Body(...), who=admin):
+        try:
+            c = takserver.set_server(body)
+        except (TakServerError, ValueError) as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "TAK Server settings changed", c["host"])
+        return takserver.view()
+
+    @app.post("/api/takserver/probe")
+    async def takserver_probe(body: dict = Body(...), who=admin):
+        c = takserver.conf()
+        return await ts(takserver.probe, c["host"], int(body.get("port") or c["enroll_port"]))
+
+    @app.post("/api/takserver/accept")
+    def takserver_accept(body: dict = Body(...), who=admin):
+        try:
+            takserver.accept(body.get("fingerprint"))
+        except TakServerError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "TAK Server certificate accepted", str(body.get("fingerprint"))[:95])
+        return takserver.view()
+
+    @app.post("/api/takserver/enroll")
+    async def takserver_enroll(body: dict = Body(...), who=admin):
+        out = await ts(takserver.enroll, body.get("user"), body.get("password"))
+        store.audit(who["name"], "enrolled with the TAK Server", "user %s" % out["user"])
+        return out
+
+    @app.post("/api/takserver/files")
+    async def takserver_files(request: Request, kind: str, password: str = "", who=admin):
+        data = await request.body()
+        if kind not in ("client", "trust") or not data or len(data) > 1024 * 1024:
+            raise HTTPException(400, "Upload a client certificate (.p12) or a trust store (.p12 or .pem).")
+        out = await ts(takserver.import_files, **({"client_p12": data, "client_password": password} if kind == "client" else {"trust": data, "trust_password": password}))
+        store.audit(who["name"], "TAK Server %s uploaded" % ("client certificate" if kind == "client" else "trust store"), "")
+        return out
+
+    @app.delete("/api/takserver")
+    async def takserver_forget(who=admin):
+        store.audit(who["name"], "TAK Server certificate removed", "")
+        await tak.configure({"relay": {"on": False}})
+        return takserver.forget()
+
+    @app.post("/api/takserver/stream")
+    async def takserver_stream(body: dict = Body(...), who=admin):
+        """Start or stop the CoT stream to the server (it is the gateway's relay, pointed at the server with our certificate)."""
+        c = takserver.conf()
+        if body.get("on") and not takserver.has_cert():
+            raise HTTPException(400, "MeshFu has no certificate for this server yet.")
+        await tak.configure({"relay": {"on": bool(body.get("on")), "host": c["host"], "port": c["stream_port"], "tls": True}})
+        store.audit(who["name"], "TAK Server stream " + ("started" if body.get("on") else "stopped"), c["host"])
+        return dict(takserver.view(), stream=tak.view()["relay"], stream_note=tak.note.get("relay", ""))
+
+    @app.get("/api/takserver/info")
+    async def takserver_info(who=viewer):
+        out = {}
+        for key, fn in (("version", takserver.version), ("groups", takserver.groups), ("contacts", takserver.contacts)):
+            try:
+                out[key] = await takserver.run(fn) if not dark["on"] else None
+            except TakServerError as e:
+                out[key], out["problem"] = None, str(e)
+        return out
+
+    @app.put("/api/takserver/groups")
+    async def takserver_groups(body: dict = Body(...), who=admin):
+        return await ts(takserver.set_groups, body.get("groups") or [])
+
+    @app.get("/api/takserver/packages")
+    async def takserver_packages(who=viewer):
+        return await ts(takserver.packages)
+
+    @app.get("/api/takserver/packages/{digest}")
+    async def takserver_package(digest: str, name: str = "package.zip", who=viewer):
+        data, kind = await ts(takserver.package_get, digest)
+        safe = re.sub(r"[^A-Za-z0-9._ -]", "_", name)[:100] or "package.zip"
+        return Response(data, media_type="application/octet-stream", headers={"Content-Disposition": 'attachment; filename="%s"' % safe, "X-Content-Type-Options": "nosniff"})
+
+    @app.post("/api/takserver/packages")
+    async def takserver_upload(request: Request, name: str = "", route: int | None = None, who=operator):
+        """Upload a data package: a .zip sent in the request, or (with route=ID) a saved route packed for TAK."""
+        if route is not None:
+            r = maps.route(route)
+            if not r:
+                raise HTTPException(404, "Route not found.")
+            name, data = "%s.zip" % re.sub(r"[^A-Za-z0-9_-]+", "_", r["name"]), tak_package(r["name"], {"%s.kml" % re.sub(r"[^A-Za-z0-9_-]+", "_", r["name"]): kml(r).encode(), "%s.gpx" % re.sub(r"[^A-Za-z0-9_-]+", "_", r["name"]): gpx(r).encode()})
+        else:
+            data = await request.body()
+        digest = await ts(takserver.package_put, name, data)
+        store.audit(who["name"], "data package uploaded to the TAK Server", name)
+        return {"hash": digest, "name": name}
+
+    @app.get("/api/takserver/missions")
+    async def takserver_missions(who=viewer):
+        return await ts(takserver.missions)
+
+    @app.get("/api/takserver/missions/{name}")
+    async def takserver_mission(name: str, who=viewer):
+        return await ts(takserver.mission, name)
+
+    @app.post("/api/takserver/missions")
+    async def takserver_mission_create(body: dict = Body(...), who=operator):
+        out = await ts(takserver.mission_create, body.get("name"), body.get("description") or "")
+        store.audit(who["name"], "mission created on the TAK Server", out["name"])
+        return out
+
+    @app.put("/api/takserver/missions/{name}/subscription")
+    async def takserver_subscribe(name: str, body: dict = Body(...), who=operator):
+        await ts(takserver.mission_subscribe, name, bool(body.get("on", True)))
+        return {"ok": True}
+
+    @app.put("/api/takserver/missions/{name}/contents")
+    async def takserver_mission_add(name: str, body: dict = Body(...), who=operator):
+        return await ts(takserver.mission_add, name, str(body.get("hash") or ""))
+
+    # ---- the Coverage estimate plugin (services/coverage.py)
+    @app.get("/api/coverage/{radio_id}/{node_id}")
+    async def coverage_node(radio_id: str, node_id: str, who=viewer):
+        n = store.node(radio_id, node_id)
+        if not n:
+            raise HTTPException(404, "Node not found.")
+        lat, lon = (n["pin_lat"], n["pin_lon"]) if n.get("pin_lat") is not None else (n.get("lat"), n.get("lon"))
+        if lat is None or lon is None:
+            raise HTTPException(400, "This node has no position.")
+        opt = plugins.values("coverage", plugins.get("coverage")["options"])
+        a = coverage.assume(n, opt["preset"], opt["region"])
+        from ..services.coverage import CoverageBusy
+        try:
+            return await coverage.run(float(lat), float(lon), a, float(opt["range_km"]), n.get("alt") if n.get("pin_lat") is None else None)
+        except CoverageBusy:
+            return JSONResponse({"busy": True}, status_code=202)
+
+    @app.get("/api/coverage/area")
+    async def coverage_area(w: float, s: float, e: float, n: float, mode: str = "signal", origin: str = "", only: str = "", who=viewer):
+        """One coverage picture for the stretch of map given: best signal from any node, or hops from an origin (a node as "radio|node", or the home base)."""
+        from ..services.coverage import CoverageError, CoverageBusy
+        opt = plugins.values("coverage", plugins.get("coverage")["options"])
+        reach = float(opt["range_km"])
+        pad_lat, pad_lon = reach / 110.54, reach / (111.32 * max(0.2, __import__("math").cos(__import__("math").radians((s + n) / 2))))
+        hidden = {r["id"] for r in store.radios() if r["protocol"] in ("adsb", "ais")}
+        nodes = []
+        for x in store.nodes():
+            lat, lon = (x["pin_lat"], x["pin_lon"]) if x.get("pin_lat") is not None else (x.get("lat"), x.get("lon"))
+            if lat is None or lon is None or x["radio_id"] in hidden:
+                continue
+            key = "%s|%s" % (x["radio_id"], x["node_id"])
+            if only and key != only:
+                continue
+            if s - pad_lat <= lat <= n + pad_lat and w - pad_lon <= lon <= e + pad_lon:
+                nodes.append({"id": key, "lat": float(lat), "lon": float(lon), "alt": x.get("alt") if x.get("pin_lat") is None else None, "hw": x.get("hw"), "role": x.get("role"),
+                              "rank": (2 if x.get("team") else 0) + (1 if x.get("owned") else 0), "heard": x.get("last_heard") or 0})
+        mid = ((s + n) / 2, (w + e) / 2)
+        nodes.sort(key=lambda q: (-q["rank"], (q["lat"] - mid[0]) ** 2 + (q["lon"] - mid[1]) ** 2))      # team and personal nodes first, then nearest the middle of the view
+        if mode == "hops":
+            fix = location.best
+            if not origin and fix:                   # hops are counted from the home base, which transmits like a typical node
+                nodes.insert(0, {"id": "home", "lat": fix["lat"], "lon": fix["lon"], "alt": None, "hw": None, "role": None})
+                origin = "home"
+            elif not origin and nodes:
+                origin = nodes[0]["id"]
+        try:
+            return await coverage.run_area(nodes, [w, s, e, n], "hops" if mode == "hops" else "signal", origin or None, reach, opt["preset"], opt["region"])
+        except CoverageBusy:
+            return JSONResponse({"busy": True}, status_code=202)
+        except CoverageError as err:
+            raise HTTPException(400, str(err))
+
+    @app.get("/api/coverage")
+    def coverage_status(who=viewer):
+        return dict(coverage.stored(), options=plugins.values("coverage", plugins.get("coverage")["options"]))
+
+    # ---- boundaries and marks people draw on the map (a flood, a fire line, a damage path, a closed area)
+    DRAW_KINDS = {"flood": ("Flood", "#2563eb"), "wildfire": ("Wildfire", "#dc2626"), "storm": ("Storm or tornado damage", "#7c3aed"), "hazard": ("Hazard", "#d97706"),
+                  "closed": ("Closed area or road", "#111827"), "search": ("Search area", "#0d9488"), "safe": ("Safe area or shelter", "#16a34a"), "other": ("Other", "#d0245a")}
+
+    def drawing_geometry(g):
+        ok = lambda p: isinstance(p, (list, tuple)) and len(p) >= 2 and all(isinstance(v, (int, float)) for v in p[:2]) and abs(p[0]) <= 180 and abs(p[1]) <= 90
+        if not isinstance(g, dict):
+            raise HTTPException(400, "Draw a shape first.")
+        t, c = g.get("type"), g.get("coordinates")
+        if t == "Point" and ok(c):
+            return {"type": "Point", "coordinates": [float(c[0]), float(c[1])]}
+        if t == "LineString" and isinstance(c, list) and 2 <= len(c) <= 2000 and all(ok(p) for p in c):
+            return {"type": "LineString", "coordinates": [[float(p[0]), float(p[1])] for p in c]}
+        if t == "Polygon" and isinstance(c, list) and len(c) == 1 and isinstance(c[0], list) and 4 <= len(c[0]) <= 2000 and all(ok(p) for p in c[0]):
+            ring = [[float(p[0]), float(p[1])] for p in c[0]]
+            if ring[0] != ring[-1]:
+                ring.append(ring[0])
+            return {"type": "Polygon", "coordinates": [ring]}
+        raise HTTPException(400, "That shape is not valid. An area needs at least three points and a line at least two.")
+
+    def drawings_all():
+        feats = []
+        for r in store._all("SELECT * FROM drawings ORDER BY id"):
+            feats.append({"type": "Feature", "id": r["id"], "geometry": json.loads(r["geometry"]),
+                          "properties": {"id": r["id"], "name": r["name"], "kind": r["kind"], "kind_name": DRAW_KINDS.get(r["kind"], DRAW_KINDS["other"])[0],
+                                         "color": r["color"] or DRAW_KINDS.get(r["kind"], DRAW_KINDS["other"])[1], "note": r["note"] or "", "who": r["who"], "t": r["t"], "updated": r["updated"]}})
+        return {"type": "FeatureCollection", "features": feats, "kinds": {k: {"name": v[0], "color": v[1]} for k, v in DRAW_KINDS.items()}}
+
+    @app.get("/api/drawings")
+    def drawings_list(who=viewer):
+        return drawings_all()
+
+    @app.post("/api/drawings")
+    def drawings_add(body: dict = Body(...), who=operator):
+        kind = body.get("kind") if body.get("kind") in DRAW_KINDS else "other"
+        name = " ".join(str(body.get("name") or "").split())[:60] or DRAW_KINDS[kind][0]
+        color = body.get("color") if re.fullmatch(r"#[0-9a-fA-F]{6}", str(body.get("color") or "")) else None
+        now = time.time()
+        store._run("INSERT INTO drawings (name, kind, color, geometry, note, who, t, updated) VALUES (?,?,?,?,?,?,?,?)",
+                   (name, kind, color, json.dumps(drawing_geometry(body.get("geometry"))), str(body.get("note") or "")[:500], who["name"], now, now))
+        store.audit(who["name"], "boundary drawn on the map", "%s (%s)" % (name, DRAW_KINDS[kind][0]))
+        hub.publish(None, "drawings", {"changed": store._one("SELECT max(id) AS id FROM drawings")["id"]})
+        return drawings_all()
+
+    @app.patch("/api/drawings/{drawing_id}")
+    def drawings_edit(drawing_id: int, body: dict = Body(...), who=operator):
+        r = store._one("SELECT * FROM drawings WHERE id=?", (drawing_id,))
+        if not r:
+            raise HTTPException(404, "Drawing not found.")
+        name = (" ".join(str(body["name"]).split())[:60] or r["name"]) if "name" in body else r["name"]
+        kind = body["kind"] if body.get("kind") in DRAW_KINDS else r["kind"]
+        note = str(body["note"])[:500] if "note" in body else r["note"]
+        geometry = json.dumps(drawing_geometry(body["geometry"])) if "geometry" in body else r["geometry"]
+        store._run("UPDATE drawings SET name=?, kind=?, note=?, geometry=?, updated=? WHERE id=?", (name, kind, note, geometry, time.time(), drawing_id))
+        hub.publish(None, "drawings", {"changed": drawing_id})
+        return drawings_all()
+
+    @app.delete("/api/drawings/{drawing_id}")
+    def drawings_remove(drawing_id: int, who=operator):
+        r = store._one("SELECT name FROM drawings WHERE id=?", (drawing_id,))
+        if r:
+            store._run("DELETE FROM drawings WHERE id=?", (drawing_id,))
+            store.audit(who["name"], "boundary removed from the map", r["name"])
+            hub.publish(None, "drawings", {"removed": drawing_id})
+        return drawings_all()
+
+    tak.drawings = drawings_all
+
+    # ---- the TAK stress test plugin (services/takstress.py). Administrators only.
+    from ..services.takstress import TakStress, TakStressError
+    takstress = TakStress(takserver, lambda: dark["on"])
+
+    @app.get("/api/takstress")
+    def takstress_view(who=admin):
+        return takstress.view()
+
+    @app.post("/api/takstress")
+    async def takstress_start(body: dict = Body(...), who=admin):
+        fix = location.best or {}
+        try:
+            out = takstress.start(body, fix.get("lat") or 0.0, fix.get("lon") or 0.0)
+        except TakStressError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "TAK stress test started", "%s port %s, %s devices, %s s" % (body.get("host"), body.get("port"), body.get("clients"), body.get("seconds")))
+        return out
+
+    @app.delete("/api/takstress")
+    def takstress_stop(who=admin):
+        return takstress.stop()
+
+    # ---- the IRC gateway plugin (services/irc.py): the mesh in Pidgin and other chat apps
+    from ..services.irc import Irc
+    irc = Irc(cfg, store, radios, lambda: plugins.on("irc"))
+    app.state.irc = irc
+
+    @app.get("/api/irc")
+    def irc_view(who=admin):
+        return irc.view()
+
+    @app.put("/api/irc")
+    async def irc_put(body: dict = Body(...), who=admin):
+        try:
+            out = await irc.configure(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "IRC gateway " + ("on" if out["conf"]["on"] else "off"), "port %d" % out["conf"]["port"])
+        return out
+
+    # ---- the Data feed plugin (services/feed.py): MQTT for Node-RED and the like, readings to Harbor Scale. Administrators only.
+    from ..services.feed import Feed, FeedError
+    feed = Feed(store, radios, vault, lambda: dark["on"], lambda: plugins.on("feed"))
+    app.state.feed = feed
+
+    @app.get("/api/feed")
+    def feed_view(who=admin):
+        return feed.view()
+
+    @app.put("/api/feed")
+    def feed_put(body: dict = Body(...), who=admin):
+        try:
+            out = feed.set_conf(body)
+        except FeedError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "data feed settings changed", ", ".join(k for k in ("mqtt", "harbor") if k in body))
+        return out
+
+    @app.post("/api/feed/push")
+    async def feed_push(who=admin):
+        try:
+            return {"pushed": await feed.push_now(), "view": feed.view()}
+        except FeedError as e:
+            raise HTTPException(400, str(e))
+
+    # ---- the Bulletin board plugin (services/board.py)
+    from ..services.board import Board, BoardError
+    board = Board(store, radios, lambda: plugins.on("board"))
+    app.state.board = board
+
+    def bb(job):
+        try:
+            return job()
+        except BoardError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/board")
+    def board_view(who=viewer):
+        return {"boards": board.boards(), "conf": board.conf()}
+
+    @app.put("/api/board")
+    def board_put(body: dict = Body(...), who=admin):
+        return {"conf": bb(lambda: board.set_conf(body)), "boards": board.boards()}
+
+    @app.get("/api/board/{name}")
+    def board_posts(name: str, who=viewer):
+        return bb(lambda: board.posts(name))
+
+    @app.post("/api/board/{name}")
+    def board_post(name: str, body: dict = Body(...), who=operator):
+        return bb(lambda: board.post(name, body.get("text"), who["name"]))
+
+    @app.delete("/api/board/posts/{post_id}")
+    def board_remove(post_id: int, who=operator):
+        board.remove(post_id)
+        return {"ok": True}
+
+    # ---- the Public page plugin (services/public.py): a read-only page for people without an account
+    from ..services.public import Public, PRECISION as PUBLIC_PRECISION
+    public = Public(store, app.state.board)
+    app.state.public = public
+
+    @app.get("/api/public")
+    def public_view(who=admin):
+        return {"conf": public.conf(), "precisions": [[k, v] for k, v in sorted(PUBLIC_PRECISION.items(), reverse=True)], "boards": [b["board"] for b in app.state.board.boards()], "preview": public.data()}
+
+    @app.put("/api/public")
+    def public_put(body: dict = Body(...), who=admin):
+        public.set_conf(body)
+        store.audit(who["name"], "public page settings changed", "new link" if body.get("new_link") else ", ".join(sorted(k for k in body))[:120])
+        return public_view(who)
+
+    def public_or_404(token):
+        if not plugins.on("public") or not public.ok(token):
+            raise HTTPException(404, "Not found.")
+
+    PUBLIC_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+                      "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"}
+
+    @app.get("/public/{token}/")
+    def public_page(token: str):
+        public_or_404(token)
+        return Response(public.page(public.conf()["title"]), media_type="text/html", headers=PUBLIC_HEADERS)
+
+    @app.get("/public/{token}/data.json")
+    def public_data(token: str):
+        public_or_404(token)
+        return JSONResponse(public.data(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/public/{token}/tiles/{z}/{x}/{y}")
+    async def public_tile(token: str, z: int, x: int, y: int):
+        public_or_404(token)
+        if not public.conf()["map"] or not cfg.tiles or not 0 <= z <= 17:
+            raise HTTPException(404, "Not found.")
+        try:
+            data, kind = await layers.tile("server", z, x, y)
+        except LayerError:
+            raise HTTPException(404, "Not found.")
+        return Response(data, media_type=kind, headers={"Cache-Control": "public, max-age=3600"})
+
+    # ---- the Automation plugin (services/automation.py): rules, areas and notifications outside
+    from ..services.automation import Automation, AutomationError
+    automation = Automation(store, radios, vault, lambda: plugins.on("automation"), lambda: dark["on"], upkeep.alert)
+    app.state.automation = automation
+
+    @app.get("/api/automation")
+    def automation_view(who=admin):
+        return automation.view()
+
+    @app.put("/api/automation")
+    def automation_put(body: dict = Body(...), who=admin):
+        try:
+            out = automation.save(body)
+        except AutomationError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "automation changed", ", ".join(k for k in ("rules", "areas", "notify") if k in body))
+        return out
+
+    @app.post("/api/automation/notify/{nid}/test")
+    async def automation_test(nid: str, who=admin):
+        try:
+            return await automation.test_notify(nid)
+        except AutomationError as e:
+            raise HTTPException(400, str(e))
+
+    # ---- the route planner (services/planner.py): BRouter-Web served from here, its requests passed on
+    from ..services.planner import Planner, PlannerError, parse_hash
+    planner = Planner(cfg, places, lambda: layers.list(), lambda: location.best, lambda: dark["on"])
+    app.state.planner = planner
+
+    def planner_part(who):
+        if not plugins.on("plan"):
+            raise HTTPException(404, "The Plan and print plugin is switched off.")
+
+    def planner_answer(out):
+        status, kind, data = out
+        return Response(data, status_code=status, media_type=kind.split(";")[0], headers={"Cache-Control": "no-store"})
+
+    async def planner_job(job):
+        try:
+            out = job()
+            return await out if asyncio.iscoroutine(out) else out
+        except PlannerError as e:
+            raise HTTPException(e.status, str(e))
+
+    @app.get("/api/planner")
+    def planner_about(who=viewer):
+        return planner.about()
+
+    @app.get("/planner/config.js")
+    def planner_config(who=viewer):
+        planner_part(who)
+        return Response(planner.config_js(), media_type="text/javascript", headers={"Cache-Control": "no-store"})
+
+    @app.get("/planner/keys.js")
+    def planner_keys(who=viewer):
+        return Response(planner.keys_js(), media_type="text/javascript")
+
+    @app.api_route("/planner/route/{path:path}", methods=["GET", "POST"])
+    async def planner_route(path: str, request: Request, who=viewer):
+        planner_part(who)
+        data = await request.body() if request.method == "POST" else None
+        if data is not None and (who["role"] == "viewer" or len(data) > 256 * 1024):
+            raise HTTPException(403, "Routing profiles can be changed by operators, up to 256 KB.")
+        return planner_answer(await planner_job(lambda: planner.route(path, request.url.query, data, request.headers.get("content-type"))))
+
+    @app.get("/planner/tiles/{path:path}")
+    async def planner_tiles(path: str, request: Request, who=viewer):
+        planner_part(who)
+        return planner_answer(await planner_job(lambda: planner.tile(path, request.url.query)))
+
+    @app.api_route("/planner/print/{path:path}", methods=["GET", "POST"])
+    async def planner_print(path: str, request: Request, who=viewer):
+        planner_part(who)
+        data = await request.body() if request.method == "POST" else None
+        if data is not None and (who["role"] == "viewer" or len(data) > 8 * 1024 ** 2):
+            raise HTTPException(403, "Maps can be printed by operators.")
+        return planner_answer(await planner_job(lambda: planner.printer(path, data, request.headers.get("content-type"))))
+
+    @app.get("/planner/profiles2/{name}")
+    async def planner_profile(name: str, who=viewer):
+        return Response(await planner_job(lambda: planner.profile(name)), media_type="text/plain")
+
+    @app.get("/planner/geocode/search")
+    def planner_geocode(q: str = "", limit: int = 8, who=viewer):
+        return planner.geocode(q, max(1, min(limit, 20)))
+
+    @app.get("/planner/geocode/reverse")
+    def planner_reverse(lat: float = 0, lon: float = 0, who=viewer):
+        return planner.reverse(lat, lon)
+
+    @app.get("/planner/{path:path}")
+    async def planner_file(path: str = "", who=viewer):
+        planner_part(who)
+        data, kind = await planner_job(lambda: planner.file(path))
+        return Response(data, media_type=kind, headers={"Cache-Control": "no-cache" if kind.startswith("text/html") else "private, max-age=3600"})
+
+    # ---- the game plugins (services/games.py): tic-tac-toe, checkers and chess by direct message
+    from ..services.games import Games, GameError, KINDS as GAME_KINDS
+    games = Games(store, radios, lambda kind: plugins.on(kind))
+    app.state.games = games
+
+    async def game_job(kind, job):
+        if kind not in GAME_KINDS:
+            raise HTTPException(404, "Unknown game.")
+        try:
+            out = job()
+            return await out if asyncio.iscoroutine(out) else out
+        except (GameError, RadioError) as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/games/{kind}")
+    async def games_list(kind: str, who=viewer):
+        return await game_job(kind, lambda: games.list(kind))
+
+    @app.post("/api/games/{kind}")
+    async def games_invite(kind: str, body: dict = Body(...), who=operator):
+        radio_or_404(str(body.get("radio") or ""))
+        return await game_job(kind, lambda: games.invite(kind, body["radio"], body.get("peer"), who["name"]))
+
+    @app.post("/api/games/{kind}/{game_id}/{action}")
+    async def games_act(kind: str, game_id: int, action: str, body: dict = Body(default={}), who=operator):
+        jobs = {"accept": lambda: games.answer(game_id, kind, True, body.get("side"), body.get("first")), "decline": lambda: games.answer(game_id, kind, False),
+                "move": lambda: games.move(game_id, kind, body.get("move")), "leave": lambda: games.leave(game_id, kind), "again": lambda: games.again(game_id, kind),
+                "sync": lambda: games.sync(game_id, kind), "remove": lambda: games.remove(game_id, kind)}
+        if action not in jobs:
+            raise HTTPException(404, "Unknown action.")
+        out = await game_job(kind, jobs[action])
+        return out if out is not None else {"ok": True}
+
+    # ---- the Telemetry plugin: what nodes report about themselves, across the fleet and over time
+    TELEMETRY_UNITS = {"battery": "%", "voltage": "V", "channel_utilization": "%", "air_util_tx": "%", "temperature": "°C", "relative_humidity": "%", "barometric_pressure": "hPa",
+                       "snr": "dB", "rssi": "dBm", "noise_floor": "dBm", "current": "mA", "lux": "lx", "uptime_seconds": "s", "gas_resistance": "MΩ", "wind_speed": "m/s", "wind_direction": "°"}
+
+    def telemetry_names(rid):
+        return {n["node_id"]: n.get("nickname") or n.get("long_name") or n.get("short_name") or n["node_id"] for n in store.nodes(rid)}
+
+    @app.get("/api/telemetry")
+    def telemetry_latest(radio: str = "", days: float = 7, who=viewer):
+        """The newest reading of every kind from every node heard in the last days."""
+        since, out, keys = time.time() - max(0.04, min(90, days)) * 86400, [], {}
+        for r in store.radios():
+            if radio and r["id"] != radio:
+                continue
+            names, rows = telemetry_names(r["id"]), {}
+            for m in store._all("SELECT node_id, key, value, MAX(t) AS t FROM metrics WHERE radio_id=? AND t>=? GROUP BY node_id, key", (r["id"], since)):
+                row = rows.setdefault(m["node_id"], {"radio_id": r["id"], "radio": r["label"] or r["id"], "node_id": m["node_id"], "name": names.get(m["node_id"], m["node_id"]), "t": 0, "values": {}})
+                row["values"][m["key"]], row["t"] = {"v": m["value"], "t": m["t"]}, max(row["t"], m["t"])
+                keys[m["key"]] = keys.get(m["key"], 0) + 1
+            out += rows.values()
+        return {"nodes": sorted(out, key=lambda x: -x["t"]), "keys": [{"key": k, "nodes": n, "unit": TELEMETRY_UNITS.get(k, "")} for k, n in sorted(keys.items(), key=lambda kv: -kv[1])]}
+
+    @app.get("/api/telemetry/series")
+    def telemetry_series(key: str, hours: float = 24, radio: str = "", nodes: str = "", format: str = "", who=viewer):
+        """One kind of reading over time, one line for each node (averaged into at most about 300 steps)."""
+        if not re.fullmatch(r"[a-z0-9_]{1,40}", key):
+            raise HTTPException(400, "That is not a kind of reading.")
+        hours = max(1, min(24 * 90, hours))
+        since, step = time.time() - hours * 3600, max(60, int(hours * 3600 / 300))
+        want = [n for n in nodes.split(",") if n][:40]
+        sql, args = "SELECT radio_id, node_id, CAST(t / ? AS INTEGER) * ? AS b, AVG(value) AS v FROM metrics WHERE key=? AND t>=?", [step, step, key, since]
+        if radio:
+            sql, args = sql + " AND radio_id=?", args + [radio]
+        if want:
+            sql, args = sql + " AND node_id IN (%s)" % ",".join("?" * len(want)), args + want
+        lines, names = {}, {}
+        for m in store._all(sql + " GROUP BY radio_id, node_id, b ORDER BY b", tuple(args)):
+            if m["radio_id"] not in names:
+                names[m["radio_id"]] = telemetry_names(m["radio_id"])
+            k = (m["radio_id"], m["node_id"])
+            lines.setdefault(k, {"radio_id": k[0], "node_id": k[1], "name": names[k[0]].get(k[1], k[1]), "points": []})["points"].append([m["b"], round(m["v"], 3)])
+        out = sorted(lines.values(), key=lambda x: -len(x["points"]))[:40 if want else 12]
+        if format == "csv":
+            rows = ["time_utc,radio,node,name,%s" % key] + ["%s,%s,%s,%s,%s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(p[0])), l["radio_id"], l["node_id"], '"%s"' % l["name"].replace('"', "'"), p[1]) for l in out for p in l["points"]]
+            return Response("\n".join(rows) + "\n", media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="telemetry-%s.csv"' % key})
+        return {"key": key, "unit": TELEMETRY_UNITS.get(key, ""), "step_s": step, "lines": out}
+
+    @app.get("/api/telemetry/prometheus")
+    def telemetry_prometheus(who=viewer):
+        """The newest readings (at most an hour old) in the Prometheus text format, for Grafana and the like. Read it with an API token."""
+        esc = lambda v: str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+        out, since = ["# HELP meshfu_reading The newest reading of one kind from one mesh node.", "# TYPE meshfu_reading gauge"], time.time() - 3600
+        for r in store.radios():
+            names = telemetry_names(r["id"])
+            for m in store._all("SELECT node_id, key, value, MAX(t) AS t FROM metrics WHERE radio_id=? AND t>=? GROUP BY node_id, key", (r["id"], since)):
+                out.append('meshfu_reading{radio="%s",node="%s",name="%s",kind="%s"} %s %d' % (esc(r["id"]), esc(m["node_id"]), esc(names.get(m["node_id"], m["node_id"])), esc(m["key"]), m["value"], m["t"] * 1000))
+        return Response("\n".join(out) + "\n", media_type="text/plain; version=0.0.4")
+
+    # ---- the TAK management plugin (services/takadmin.py): the TAK servers that run on this machine. Administrators only.
+    from ..services.takadmin import TakAdmin, TakAdminError
+    takadmin = TakAdmin(store, cfg.data_dir, vault)
+    app.state.takadmin = takadmin
+
+    # ---- the Resources plugin (services/resources.py): what MeshFu, its radios and the servers it manages cost this machine
+    from ..services.resources import Resources
+    resources = Resources(store, host, takadmin, cfg.data_dir, lambda: plugins.on("resources"))
+    app.state.resources = resources
+
+    @app.get("/api/resources")
+    def resources_view(who=viewer):
+        return resources.view()
+
+    # ---- the TAK installer (services/installer.py): offered after first-run setup, there whenever it is opened later
+    from ..services.installer import Installer, InstallerError, CHOICES as TAK_CHOICES
+
+    def plugin_on_quietly(pid):
+        try:
+            if not plugins.on(pid):
+                plugins.switch(pid, True)
+                hub.publish(None, "plugins", None)
+        except PluginError:
+            pass
+
+    installer = Installer(store, takadmin, cfg.data_dir, lambda: dark["on"], plugin_on_quietly, data_host=cfg.data_host, local_host=cfg.local_host)
+    app.state.installer = installer
+
+    def installer_job(job):
+        try:
+            return job()
+        except (InstallerError, TakAdminError) as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/installer")
+    async def installer_view(who=admin):
+        return await asyncio.get_running_loop().run_in_executor(None, installer.assess)
+
+    @app.post("/api/installer/offered")
+    def installer_offered(who=admin):
+        installer.set_offered()
+        return {"ok": True}
+
+    @app.post("/api/installer/choose")
+    def installer_choose(body: dict = Body(...), who=admin):
+        """For the kinds not installed from here: switch on the screen where the rest is done."""
+        choice = next((c for c in TAK_CHOICES if c["id"] == body.get("id")), None)
+        if not choice:
+            raise HTTPException(400, "Choose one of the listed kinds.")
+        plugin_on_quietly(choice["plugin"])
+        installer.set_offered()
+        store.audit(who["name"], "TAK installer", "chose %s" % choice["id"])
+        return {"plugin": choice["plugin"]}
+
+    @app.post("/api/installer/freetakserver")
+    def installer_fts(body: dict = Body(...), who=admin):
+        job = installer_job(lambda: installer.install_fts(body))
+        installer.set_offered()
+        store.audit(who["name"], "TAK installer", "FreeTAKServer install started")
+        return job
+
+    @app.post("/api/installer/freetakserver/reinstate")
+    def installer_fts_back(body: dict = Body(default={}), who=admin):
+        job = installer_job(lambda: installer.reinstate_fts(body.get("host")))
+        store.audit(who["name"], "TAK installer", "FreeTAKServer started again on this machine")
+        return job
+
+    @app.post("/api/installer/opentakserver")
+    def installer_ots(body: dict = Body(...), who=admin):
+        job = installer_job(lambda: installer.install_ots(body, again=bool(body.get("again"))))
+        installer.set_offered()
+        store.audit(who["name"], "TAK installer", "OpenTAKServer install started")
+        return job
+
+    @app.put("/api/installer/official/file")
+    async def installer_official_file(request: Request, name: str = "", who=admin):
+        """The release file the person downloaded from tak.gov in their own browser, handed over as the body of the request."""
+        import queue as _q
+        q = _q.Queue(maxsize=16)
+
+        def chunks():
+            while True:
+                c = q.get()
+                if c is None:
+                    return
+                yield c
+        loop = asyncio.get_running_loop()
+        job = loop.run_in_executor(None, lambda: installer.official_take(name, chunks()))
+        try:
+            async for chunk in request.stream():
+                while not job.done():
+                    try:
+                        q.put(chunk, timeout=0.05)
+                        break
+                    except _q.Full:
+                        await asyncio.sleep(0.01)
+                if job.done():
+                    break
+        finally:
+            while not job.done():
+                try:
+                    q.put(None, timeout=0.05)
+                    break
+                except _q.Full:
+                    await asyncio.sleep(0.01)
+        try:
+            out = await job
+        except InstallerError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "TAK installer", "release file handed over: %s" % out["name"])
+        return out
+
+    @app.post("/api/installer/official")
+    def installer_official(body: dict = Body(...), who=admin):
+        job = installer_job(lambda: installer.install_official(body, again=bool(body.get("again"))))
+        installer.set_offered()
+        store.audit(who["name"], "TAK installer", "TAK Server build started")
+        return job
+
+    @app.delete("/api/installer/official")
+    async def installer_official_remove(data: bool = False, who=admin):
+        out = await asyncio.get_running_loop().run_in_executor(None, lambda: installer_job(lambda: installer.remove_official(data)))
+        store.audit(who["name"], "TAK installer", "TAK Server removed%s" % (" with its data" if data else ""))
+        return out
+
+    @app.post("/api/installer/noted")
+    def installer_noted(who=admin):
+        installer.noted()
+        return {"ok": True}
+
+    @app.delete("/api/installer/opentakserver")
+    async def installer_ots_remove(data: bool = False, who=admin):
+        out = await asyncio.get_running_loop().run_in_executor(None, lambda: installer_job(lambda: installer.remove_ots(data)))
+        store.audit(who["name"], "TAK installer", "OpenTAKServer removed%s" % (" with its data" if data else ""))
+        return out
+
+    @app.delete("/api/installer/freetakserver")
+    async def installer_fts_remove(data: bool = False, who=admin):
+        out = await asyncio.get_running_loop().run_in_executor(None, lambda: installer_job(lambda: installer.remove_fts(data)))
+        store.audit(who["name"], "TAK installer", "FreeTAKServer removed%s" % (" with its data" if data else ""))
+        return out
+
+    async def ta(fn, *a, **k):
+        try:
+            return await asyncio.to_thread(fn, *a, **k)
+        except TakAdminError as e:
+            raise HTTPException(400, str(e))
+
+    def manage_routes(base, kind):
+        """One management plugin: the same screens and routes, for the servers of one kind."""
+        @app.get(base)
+        def manage_view(who=admin):
+            return takadmin.view(kind)
+
+        @app.put(base)
+        async def manage_put(body: dict = Body(...), who=admin):
+            if "tool" in body:
+                await ta(takadmin.set_tool, body["tool"])
+            if isinstance(body.get("server"), dict):
+                row = await ta(takadmin.save_server, dict(body["server"], kind=kind))
+                store.audit(who["name"], "TAK management: server saved", "%s (%s)" % (row["name"], row["kind"]))
+            return takadmin.view(kind)
+
+        @app.delete(base + "/{sid}")
+        def manage_remove(sid: str, who=admin):
+            try:
+                takadmin.of_kind(sid, kind)
+            except TakAdminError as e:
+                raise HTTPException(400, str(e))
+            takadmin.remove_server(sid)
+            return takadmin.view(kind)
+
+        @app.get(base + "/{sid}/status")
+        async def manage_status(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            return await ta(takadmin.status, sid)
+
+        @app.post(base + "/{sid}/control")
+        async def manage_control(sid: str, body: dict = Body(...), who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            out = await ta(takadmin.control, sid, body.get("action"), body.get("container"))
+            store.audit(who["name"], "TAK management: %s" % body.get("action"), "%s%s" % (sid, " / " + str(body.get("container")) if body.get("container") else ""))
+            return out
+
+        @app.get(base + "/{sid}/logs")
+        async def manage_logs(sid: str, container: str, lines: int = 200, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            return await ta(takadmin.logs, sid, container, lines)
+
+        @app.get(base + "/{sid}/health")
+        async def manage_health(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            return await ta(takadmin.health, sid)
+
+        @app.get(base + "/{sid}/people")
+        async def manage_people(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            if kind == "opentakserver":
+                return {"users": await ta(takadmin.ots_users, sid), "certs": []}
+            if kind == "freetakserver":
+                return {"users": [], "certs": await ta(takadmin.fts_users, sid)}
+            return {"users": await ta(takadmin.users, sid), "certs": await ta(takadmin.certs, sid)}
+
+        @app.post(base + "/{sid}/install")
+        async def manage_install(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            out = await ta(takadmin.install, sid)
+            store.audit(who["name"], "TAK management: container made", sid)
+            return out
+
+        @app.delete(base + "/{sid}/install")
+        async def manage_uninstall(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            out = await ta(takadmin.uninstall, sid)
+            store.audit(who["name"], "TAK management: container removed", sid)
+            return out
+
+        @app.get(base + "/{sid}/joining")
+        async def manage_joining(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            store.audit(who["name"], "Voice server: joining details shown", sid)
+            return await ta(takadmin.joining, sid)
+
+        @app.get(base + "/{sid}/streams")
+        async def manage_streams(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            return await ta(takadmin.streams, sid)
+
+        @app.post(base + "/{sid}/streams/announce")
+        async def manage_announce(sid: str, body: dict = Body(...), who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            fix = location.best or {}
+            ev = await ta(takadmin.video_event, sid, body.get("name"), fix.get("lat") or 0.0, fix.get("lon") or 0.0)
+            if not (tak.clients or tak._relay_writer):
+                raise HTTPException(400, "MeshFu is not connected to a TAK server or to TAK devices, so there is no one to tell.")
+            await tak._say([ev])
+            store.audit(who["name"], "Video stream announced to TAK", str(body.get("name")))
+            return {"ok": True}
+
+        @app.post(base + "/{sid}/sign-in")
+        async def manage_sign_in(sid: str, body: dict = Body(...), who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            await ta(takadmin.ots_sign_in, sid, body.get("user"), body.get("password"), body.get("api"))
+            store.audit(who["name"], "TAK management: administrator sign-in kept", sid)
+            return takadmin.view(kind)
+
+        @app.post(base + "/{sid}/users")
+        async def manage_user(sid: str, body: dict = Body(...), who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            """password: a given one; absent, MeshFu makes one up and returns it once; "" leaves the password as it is."""
+            if kind == "opentakserver":
+                out = await ta(takadmin.ots_user_set, sid, body.get("name"), body.get("password"), bool(body.get("admin")))
+            else:
+                out = await ta(takadmin.user_set, sid, body.get("name"), body.get("password"), bool(body.get("admin")), body.get("group"))
+            store.audit(who["name"], "TAK management: user saved", "%s on %s" % (out["name"], sid))
+            if out.get("password") or body.get("password"):
+                out["enroll"] = await ta(takadmin.enroll_code, sid, out["name"], out.get("password") or body.get("password"))
+            return out
+
+        @app.delete(base + "/{sid}/users/{name}")
+        async def manage_user_delete(sid: str, name: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            await ta(takadmin.ots_user_delete if kind == "opentakserver" else takadmin.user_delete, sid, name)
+            store.audit(who["name"], "TAK management: user deleted", "%s on %s" % (name, sid))
+            return {"ok": True}
+
+        @app.post(base + "/{sid}/certs")
+        async def manage_cert(sid: str, body: dict = Body(...), who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            if kind == "freetakserver":
+                out = await ta(takadmin.fts_user_add, sid, body.get("name"), body.get("team") or "Cyan", body.get("device") or "mobile")
+                store.audit(who["name"], "TAK management: user made", "%s on %s" % (out["name"], sid))
+                return out
+            out = await ta(takadmin.cert_make, sid, body.get("name"))
+            if body.get("admin"):
+                await ta(takadmin.cert_admin, sid, out["name"], True)
+            store.audit(who["name"], "TAK management: certificate made", "%s on %s" % (out["name"], sid))
+            return out
+
+        @app.post(base + "/{sid}/certs/{name}/{action}")
+        async def manage_cert_action(sid: str, name: str, action: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            if kind == "freetakserver" and action == "delete":
+                await ta(takadmin.fts_user_delete, sid, name)
+                store.audit(who["name"], "TAK management: user deleted", "%s on %s" % (name, sid))
+                return {"ok": True}
+            if action not in ("admin", "user", "revoke") or kind != "official":
+                raise HTTPException(404, "No such action.")
+            await ta(takadmin.cert_revoke, sid, name) if action == "revoke" else await ta(takadmin.cert_admin, sid, name, action == "admin")
+            store.audit(who["name"], "TAK management: certificate %s" % {"admin": "made administrator", "user": "made ordinary user", "revoke": "revoked"}[action], "%s on %s" % (name, sid))
+            return {"ok": True}
+
+        @app.get(base + "/{sid}/certs/{name}/package")
+        async def manage_package(sid: str, name: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            if kind == "freetakserver":
+                name, data = await ta(takadmin.fts_package, sid, name)
+            else:
+                data = await ta(takadmin.package, sid, name)
+            store.audit(who["name"], "TAK management: data package downloaded", "%s on %s" % (name, sid))
+            return Response(data, media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="%s-%s.zip"' % (sid, name)})
+
+        @app.post(base + "/{sid}/backup")
+        async def manage_backup(sid: str, who=admin):
+            await ta(takadmin.of_kind, sid, kind)
+            out = await ta(takadmin.backup, sid)
+            store.audit(who["name"], "TAK management: backup taken", "%s, %s" % (sid, out["file"]))
+            return out
+
+
+    for _base, _kind in (("/api/takadmin", "official"), ("/api/otsadmin", "opentakserver"), ("/api/ftsadmin", "freetakserver"), ("/api/voice", "mumble"), ("/api/video", "mediamtx")):
+        manage_routes(_base, _kind)
+
+    # ---- go dark (services/dark.py)
+    @app.get("/api/dark")
+    def dark_view(who=viewer):
+        return darkness.view()
+
+    @app.post("/api/dark")
+    async def dark_set(body: dict = Body(...), who=operator):
+        return await darkness.go(bool(body.get("on")), who["name"])
+
+    def page_build():
+        """A short stamp of the page this server serves: it changes whenever the page is rebuilt."""
+        try:
+            import hashlib
+            with open(os.path.join(cfg.static or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static"), "index.html"), "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()[:12]
+        except OSError:
+            return ""
+
+    @app.get("/api/tls/authority")
+    def tls_authority():
+        """The certificate of this server's own authority, for a device to install once so that it trusts the page. No sign-in: it is public by nature."""
+        path = os.path.join(cfg.data_dir, "web-tls", "ca.pem")
+        if not os.path.isfile(path):
+            raise HTTPException(404, "This server does not use its own certificate authority.")
+        return FileResponse(path, media_type="application/x-x509-ca-cert", filename="meshfu-authority.crt")
+
+    # ---- place names kept on this machine (services/places.py)
+    @app.get("/api/places")
+    def places_status(who=viewer):
+        return places.status()
+
+    @app.get("/api/places/near")
+    def places_near(lat: float, lon: float, limit: int = 10, km: float = 100, who=viewer):
+        return places.near(lat, lon, limit, min(km, 2000))
+
+    @app.get("/api/places/search")
+    def places_search(q: str, lat: float | None = None, lon: float | None = None, limit: int = 20, who=viewer):
+        return places.search(q, lat, lon, limit)
+
+    # ---- map layers (services/layers.py): every map the page shows comes through these
+    def layer_job(job):
+        try:
+            return job()
+        except LayerError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/layers")
+    def layers_list(who=viewer):
+        is_admin = who["role"] == "admin"
+        return {"layers": layers.list(is_admin), "types": LAYER_TYPES, "cache": layers.cache_size() if is_admin else None,
+                "catalog": [{k: c.get(k) for k in ("key", "name", "role", "attribution", "ahead", "refresh_s")} for c in CATALOG] if is_admin else []}
+
+    @app.post("/api/layers")
+    def layers_add(body: dict = Body(...), who=admin):
+        row = layer_job(lambda: layers.add(body))
+        store.audit(who["name"], "map layer added", row["name"])
+        hub.publish(None, "layers", None)
+        return row
+
+    @app.post("/api/layers/file")
+    async def layers_add_file(request: Request, name: str, role: str = "", label: str = "", who=admin):
+        data = await request.body()
+        row = layer_job(lambda: layers.add_file(name, data, {"role": role, "name": label}))
+        store.audit(who["name"], "map layer added", "%s (%s file)" % (row["name"], row["type"]))
+        hub.publish(None, "layers", None)
+        return row
+
+    @app.patch("/api/layers/{layer_id}")
+    def layers_edit(layer_id: str, body: dict = Body(...), who=admin):
+        row = layer_job(lambda: layers.edit(layer_id, body))
+        hub.publish(None, "layers", None)
+        return row
+
+    @app.delete("/api/layers/{layer_id}")
+    def layers_remove(layer_id: str, who=admin):
+        layer_job(lambda: layers.remove(layer_id))
+        store.audit(who["name"], "map layer removed", layer_id)
+        hub.publish(None, "layers", None)
+        return {"ok": True}
+
+    @app.get("/api/layers/{layer_id}/shapes")
+    async def layers_shapes(layer_id: str, who=viewer):
+        if layer_id == "wx-fire":                 # a live layer of the Weather plugin
+            if not plugins.on("weather") or dark["on"]:
+                raise HTTPException(404, "Layer not found.")
+            try:
+                return await weather.wildfires()
+            except WeatherError as e:
+                raise HTTPException(502, str(e))
+        return layer_job(lambda: layers.shapes(layer_id))
+
+    @app.delete("/api/layers/{layer_id}/cache")
+    def layers_clear(layer_id: str, who=admin):
+        layers.clear_cache(layer_id)
+        return layers.cache_size()
+
+    @app.post("/api/layers/{layer_id}/ahead")
+    async def layers_ahead(layer_id: str, body: dict = Body(...), who=admin):
+        job = layer_job(lambda: layers.ahead(layer_id, body.get("bounds"), body.get("minzoom", 0), body.get("maxzoom", 12)))
+        store.audit(who["name"], "map area downloaded ahead", "%s, %d tiles" % (layer_id, job["total"]))
+        return job
+
+    @app.get("/api/layers/jobs/{job_id}")
+    def layers_job(job_id: str, who=viewer):
+        return layer_job(lambda: layers.job(job_id))
+
+    @app.delete("/api/layers/jobs/{job_id}")
+    def layers_job_stop(job_id: str, who=admin):
+        return layer_job(lambda: layers.stop(job_id))
+
+    @app.get("/api/layers/{layer_id}/style")
+    def layers_style(layer_id: str, who=viewer):
+        return layer_job(lambda: layers.style(layer_id))
+
+    async def style_part(layer_id, what, *args):
+        try:
+            data, kind = await layers.style_part(layer_id, what, *args)
+        except LayerError as e:
+            raise HTTPException(404, str(e))
+        return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/layers/{layer_id}/vt/{n}/{z}/{x}/{y}")
+    async def layers_style_tile(layer_id: str, n: int, z: int, x: int, y: int, who=viewer):
+        return await style_part(layer_id, "tile", n, z, x, y)
+
+    @app.get("/api/layers/{layer_id}/glyphs/{stack}/{span}.pbf")
+    async def layers_style_glyphs(layer_id: str, stack: str, span: str, who=viewer):
+        return await style_part(layer_id, "glyphs", stack, span)
+
+    @app.get("/api/layers/{layer_id}/sprite{suffix}")
+    async def layers_style_sprite(layer_id: str, suffix: str, who=viewer):
+        return await style_part(layer_id, "sprite", suffix)
+
+    @app.get("/api/layers/{layer_id}/{z}/{x}/{y}")
+    async def layers_tile(layer_id: str, z: int, x: int, y: int, who=viewer):
+        try:
+            data, kind = await layers.tile(layer_id, z, x, y)
+        except LayerError as e:
+            raise HTTPException(404, str(e))
+        return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=300"})
+
+    # ---- the Weather plugin (services/weather.py): the only requests MeshFu makes to the internet
+    @app.get("/api/weather")
+    async def weather_get(who=viewer):
+        if dark["on"]:
+            return {"alerts": [], "problems": ["MeshFu is dark: nothing is fetched from outside."], "t": time.time(), "conf": weather.conf(),
+                    "radars": {k: {"name": v["name"], "maxzoom": v["maxzoom"], "credit": v["credit"]} for k, v in RADARS.items()}}
+        c = weather.conf()
+        return dict(await weather.alerts(), conf=c, radars={k: {"name": v["name"], "maxzoom": v["maxzoom"], "credit": v["credit"]} for k, v in RADARS.items()})
+
+    @app.put("/api/weather")
+    def weather_put(body: dict = Body(...), who=admin):
+        try:
+            c = weather.set_conf(body)
+        except WeatherError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "weather settings changed", "%s; areas %s" % (c["radar"], ", ".join(c["areas"]) or "none"))
+        return c
+
+    @app.get("/api/weather/wind")
+    async def weather_wind(w: float, s: float, e: float, n: float, who=viewer):
+        if dark["on"]:
+            raise HTTPException(503, "MeshFu is dark: nothing is fetched from outside.")
+        try:
+            return await weather.wind([w, s, e, n])
+        except WeatherError as err:
+            raise HTTPException(502, str(err))
+
+    @app.get("/api/weather/hourly")
+    async def weather_hourly(lat: float, lon: float, who=viewer):
+        if dark["on"]:
+            raise HTTPException(503, "MeshFu is dark: nothing is fetched from outside.")
+        try:
+            return await weather.hourly(lat, lon)
+        except WeatherError as err:
+            raise HTTPException(502, str(err))
+
+    @app.get("/api/weather/point")
+    async def weather_point(lat: float, lon: float, who=viewer):
+        if dark["on"]:
+            raise HTTPException(503, "MeshFu is dark: nothing is fetched from outside.")
+        try:
+            return await weather.point(lat, lon)
+        except WeatherError as err:
+            raise HTTPException(502, str(err))
+
+    @app.get("/api/weather/radar/{z}/{x}/{y}.png")
+    async def weather_tile(z: int, x: int, y: int, who=viewer):
+        try:
+            return Response(await weather.tile(z, x, y), media_type="image/png", headers={"Cache-Control": "private, max-age=240"})
+        except WeatherError as e:
+            raise HTTPException(502, str(e))
+
+    # ---- a copy of the whole install (core/backup.py)
+    @app.get("/api/backup")
+    def backup_download(who=admin):
+        """Everything that makes this install, in one file. It holds keys and password hashes."""
+        path = os.path.join(cfg.data_dir, "install-backup.tmp")
+        install_backup.make(cfg, path)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        os.remove(path)
+        store.audit(who["name"], "server backup downloaded", "%d KB" % (len(data) // 1024))
+        return Response(data, media_type="application/gzip", headers={"Content-Disposition": 'attachment; filename="meshfu-backup-%s.tar.gz"' % time.strftime("%Y%m%d-%H%M")})
+
+    # ---- plugins (see services/plugins.py and docs/PLUGINS.md)
+    def plugin_job(job):
+        try:
+            return job()
+        except PluginError as e:
+            raise HTTPException(400, str(e))
+
+    def plugin_on(pid, who):
+        p = plugins.get(pid)
+        if not p or not (p["enabled"] or who["role"] == "admin"):
+            raise HTTPException(404, "Plugin not found.")
+        return p
+
+    @app.get("/api/plugins")
+    def plugin_list(who=viewer):
+        """Everyone gets the plugins that are switched on; an administrator gets every one."""
+        return [p for p in plugins.list() if p["enabled"] or who["role"] == "admin"]
+
+    @app.get("/api/plugins/{pid}/code")
+    def plugin_code(pid: str, who=viewer):
+        plugin_on(pid, who)
+        return {"code": plugin_job(lambda: plugins.code(pid))}
+
+    @app.post("/api/plugins")
+    def plugin_add(body: dict = Body(...), who=admin):
+        p = plugin_job(lambda: plugins.add(body.get("id"), body.get("code")))
+        store.audit(who["name"], "plugin added", p["id"])
+        hub.publish(None, "plugins", None)
+        return p
+
+    @app.put("/api/plugins/{pid}")
+    def plugin_switch(pid: str, body: dict = Body(...), who=admin):
+        p = plugin_job(lambda: plugins.switch(pid, bool(body.get("enabled"))))
+        store.audit(who["name"], "plugin enabled" if p["enabled"] else "plugin disabled", "%s%s" % (pid, (" (permissions: %s)" % ", ".join(p["needs"])) if p["enabled"] and p["needs"] else ""))
+        hub.publish(None, "plugins", None)
+        return p
+
+    @app.put("/api/plugins/{pid}/options")
+    def plugin_options(pid: str, body: dict = Body(...), who=admin):
+        p = plugin_job(lambda: plugins.set_options(pid, body))
+        if pid == "weather":
+            weather.forget()
+        store.audit(who["name"], "plugin options changed", "%s: %s" % (pid, ", ".join(sorted(body))[:120]))
+        hub.publish(None, "plugins", None)
+        return p
+
+    @app.delete("/api/plugins/{pid}")
+    def plugin_remove(pid: str, who=admin):
+        plugin_job(lambda: plugins.remove(pid))
+        store.audit(who["name"], "plugin removed", pid)
+        hub.publish(None, "plugins", None)
+        return {"ok": True}
+
+    @app.get("/api/plugins/{pid}/store")
+    def plugin_kept(pid: str, who=viewer):
+        plugin_on(pid, who)
+        return plugins.kept(pid, who["name"])
+
+    @app.put("/api/plugins/{pid}/store/{key}")
+    def plugin_keep(pid: str, key: str, body: dict = Body(...), who=viewer):
+        plugin_on(pid, who)
+        plugin_job(lambda: plugins.keep(pid, who["name"], key, body.get("value")))
+        return {"ok": True}
+
+    # ---- the page (built from web/ into meshfu/static; see web/vite.config.ts)
+    static = cfg.static or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
+    if os.path.isfile(os.path.join(static, "index.html")):
+        app.mount("/assets", StaticFiles(directory=os.path.join(static, "assets")), name="assets")
+
+        @app.get("/")
+        def page():
+            return FileResponse(os.path.join(static, "index.html"), headers={"Cache-Control": "no-cache"})
+
+        # what a phone needs to put MeshFu on its home screen: the description, the icons, and the worker that keeps the page's own files
+        ROOT = {"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript", "icon.svg": "image/svg+xml", "logo.svg": "image/svg+xml", "icon-192.png": "image/png",
+                "icon-512.png": "image/png", "icon-maskable-512.png": "image/png", "apple-touch-icon.png": "image/png"}
+
+        @app.get("/{name}")
+        def root_file(name: str):
+            if name not in ROOT or not os.path.isfile(os.path.join(static, name)):
+                raise HTTPException(404, "Not found.")
+            return FileResponse(os.path.join(static, name), media_type=ROOT[name], headers={"Cache-Control": "no-cache"})
+
+    return app

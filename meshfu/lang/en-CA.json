@@ -1,0 +1,11 @@
+{
+ "_name": "English (Canada)",
+ "_note": "Only the sentences that are spelled differently from US English.",
+ "Colors": "Colours",
+ "Accent color": "Accent colour",
+ "Custom color": "Custom colour",
+ "The night theme always uses red. The accent color applies to the other themes.": "The night theme always uses red. The accent colour applies to the other themes.",
+ "Node colors": "Node colours",
+ "Stored on the server and the same for everyone. A node uses the first color that applies: its own color (set in its details), the color for our own nodes if it is marked \"ours\", or otherwise the color of the radio it was heard on.": "Stored on the server and the same for everyone. A node uses the first colour that applies: its own colour (set in its details), the colour for our own nodes if it is marked \"ours\", or otherwise the colour of the radio it was heard on.",
+ "Metric (kilometers, °C, km/h, millimeters)": "Metric (kilometres, °C, km/h, millimetres)"
+}

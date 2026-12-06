@@ -1,0 +1,43 @@
+:root {
+  --bg: #f4f5f7; --panel: #ffffff; --ink: #1c2530; --soft: #5d6b7a; --line: #d9dee4; --accent: #1f6fd0; --bad: #c0392b; --ok: #2e7d32;
+  --head: #1d2733; --head-ink: #eef2f6; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 15px; color-scheme: light;
+}
+/* the theme is chosen under Appearance; "Device theme" is worked out by the page (lib/prefs.svelte.ts) */
+:root[data-theme="dark"] { --bg: #12171d; --panel: #1b222b; --ink: #e6ebf0; --soft: #9aa7b4; --line: #2c3743; --accent: #5aa2ff; --bad: #ef6b5c; --ok: #5cc267; --head: #0d1217; color-scheme: dark; }
+/* night: nothing but dim red on black, to keep eyes used to the dark */
+:root[data-theme="night"] { --bg: #000000; --panel: #0a0000; --ink: #d23a2a; --soft: #8a2a20; --line: #3a0f0a; --accent: #a8281c; --bad: #ff5a47; --ok: #c2442f; --head: #000000; --head-ink: #d23a2a; color-scheme: dark; }
+:root[data-theme="night"] .maplibregl-canvas { filter: grayscale(1) brightness(0.45) sepia(1) hue-rotate(-50deg) saturate(4); }
+:root[data-theme="contrast"] { --bg: #ffffff; --panel: #ffffff; --ink: #000000; --soft: #1a1a1a; --line: #000000; --accent: #0033cc; --bad: #b00000; --ok: #005a00; --head: #000000; --head-ink: #ffffff; }
+:root[data-theme="contrast"] button, :root[data-theme="contrast"] input, :root[data-theme="contrast"] select { border-width: 2px; }
+/* palettes: other sets of background colors for the dark theme (Appearance) */
+:root[data-palette="midnight"] { --bg: #0b1020; --panel: #121933; --line: #25305a; --head: #070b18; }
+:root[data-palette="slate"] { --bg: #0f172a; --panel: #1e293b; --line: #334155; --head: #0b1220; }
+:root[data-palette="zinc"] { --bg: #18181b; --panel: #27272a; --line: #3f3f46; --head: #101012; }
+:root[data-palette="graphite"] { --bg: #111111; --panel: #1c1c1c; --line: #333333; --head: #0a0a0a; }
+:root[data-palette="deepsea"] { --bg: #06202b; --panel: #0b2f3f; --line: #17475c; --head: #04161e; }
+:root[data-palette="dusk"] { --bg: #1d1425; --panel: #2a1d36; --line: #44305a; --head: #140d1a; }
+:root[data-palette="evergreen"] { --bg: #0e1c16; --panel: #162a21; --line: #254436; --head: #09130f; }
+/* reduce motion: no decoration that moves; things that show work in progress still do */
+:root[data-motion="reduce"] *, :root[data-motion="reduce"] *::before, :root[data-motion="reduce"] *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+:root[data-motion="reduce"] .spin, :root[data-motion="reduce"] [aria-busy="true"] { animation: revert !important; }
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 0.4em 0.8em; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--bad); }
+button:disabled { opacity: 0.5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input, select, textarea { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 0.45em 0.6em; width: 100%; }
+label { display: block; font-size: 0.9em; color: var(--soft); margin: 0.7em 0 0.2em; }
+a { color: var(--accent); }
+h1, h2, h3 { margin: 0 0 0.5em; font-weight: 600; }
+h2 { font-size: 1.15em; } h3 { font-size: 1em; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 1em; }
+.soft { color: var(--soft); } .bad { color: var(--bad); } .small { font-size: 0.85em; }
+.row { display: flex; gap: 0.6em; align-items: center; } .grow { flex: 1; min-width: 0; }
+.chip { display: inline-block; padding: 0.05em 0.5em; border-radius: 999px; font-size: 0.8em; color: #fff; }
+.badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 0 0.45em; font-size: 0.8em; min-width: 1.4em; text-align: center; }
+.dot { width: 0.65em; height: 0.65em; border-radius: 50%; display: inline-block; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

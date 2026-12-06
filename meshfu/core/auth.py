@@ -1,0 +1,139 @@
+"""Accounts, sessions and the break-glass code.
+
+Three levels: viewer (read), operator (chat, ask nodes, map, print), admin (radio settings, keys, accounts).
+Break glass: when no administrator or operator can be reached, a person AT THE MACHINE runs `meshfu break-glass`,
+which prints a one-time code. Typed at the sign-in page, the code opens a short session at the level it was made
+for. Making a code and using one are both written to the audit list, and administrators are shown it afterwards."""
+import hashlib, hmac, os, secrets, time
+
+ROLES = ("viewer", "operator", "admin")
+SESSION_S = 90 * 86400
+GLASS_CODE_S = 15 * 60          # how long an unused code can be redeemed
+GLASS_WORDS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # no 0/O, 1/I
+
+
+class AuthError(Exception):
+    pass
+
+
+def rank(role):
+    return ROLES.index(role)
+
+
+def _hash_pw(password, salt=None):
+    salt = salt or os.urandom(16)
+    d = hashlib.scrypt(password.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return "scrypt$%s$%s" % (salt.hex(), d.hex())
+
+
+def _check_pw(password, stored):
+    try:
+        _, salt, d = stored.split("$")
+        return hmac.compare_digest(_hash_pw(password, bytes.fromhex(salt)), stored)
+    except ValueError:
+        return False
+
+
+def _h(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class Auth:
+    def __init__(self, store, api_token=""):
+        self.store = store
+        self.api_token = api_token      # MULTIMESH_TOKEN: a program's bearer token, administrator level (as Multimesh)
+
+    # ---- accounts
+    def accounts(self):
+        return self.store._all("SELECT id, name, role, disabled, created FROM accounts ORDER BY name")
+
+    def has_accounts(self):
+        return bool(self.store._one("SELECT 1 AS x FROM accounts WHERE disabled=0 LIMIT 1"))
+
+    def add_account(self, name, role, password, by="setup"):
+        name = (name or "").strip()
+        if role not in ROLES:
+            raise AuthError("The role must be viewer, operator or admin.")
+        if not name or len(password or "") < 8:
+            raise AuthError("Enter a name and a password of at least 8 characters.")
+        if self.store._one("SELECT 1 AS x FROM accounts WHERE name=?", (name,)):
+            raise AuthError("An account named %s already exists." % name)
+        self.store._run("INSERT INTO accounts (name, role, pw, created) VALUES (?,?,?,?)", (name, role, _hash_pw(password), time.time()))
+        self.store.audit(by, "account added", "%s (%s)" % (name, role))
+
+    def edit_account(self, account_id, by, role=None, password=None, disabled=None):
+        acc = self.store._one("SELECT * FROM accounts WHERE id=?", (account_id,))
+        if not acc:
+            raise AuthError("Account not found.")
+        if role is not None and role not in ROLES:
+            raise AuthError("The role must be viewer, operator or admin.")
+        if password is not None and len(password) < 8:
+            raise AuthError("A password must be at least 8 characters.")
+        with self.store.tx() as db:      # leaving no administrator raises, which undoes the lot
+            if role is not None:
+                db.execute("UPDATE accounts SET role=? WHERE id=?", (role, account_id))
+            if password is not None:
+                db.execute("UPDATE accounts SET pw=? WHERE id=?", (_hash_pw(password), account_id))
+            if disabled is not None:
+                db.execute("UPDATE accounts SET disabled=? WHERE id=?", (1 if disabled else 0, account_id))
+            if not db.execute("SELECT 1 FROM accounts WHERE role='admin' AND disabled=0").fetchone():
+                raise AuthError("At least one administrator must remain.")
+            db.execute("DELETE FROM sessions WHERE account_id=?", (account_id,))
+        self.store.audit(by, "account changed", acc["name"])
+
+    # ---- sessions
+    def _session(self, account_id, role, kind, who, seconds):
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        self.store._run("INSERT INTO sessions (token, account_id, role, kind, who, created, expires) VALUES (?,?,?,?,?,?,?)",
+                        (_h(token), account_id, role, kind, who, now, now + seconds))
+        return token
+
+    def login(self, name, password):
+        acc = self.store._one("SELECT * FROM accounts WHERE name=? AND disabled=0", ((name or "").strip(),))
+        if not acc or not _check_pw(password or "", acc["pw"]):
+            self.store.audit(name or "?", "sign-in refused")
+            raise AuthError("Incorrect name or password.")
+        return self._session(acc["id"], acc["role"], "password", acc["name"], SESSION_S)
+
+    def logout(self, token):
+        self.store._run("DELETE FROM sessions WHERE token=?", (_h(token or ""),))
+
+    def who(self, token):
+        """{name, role, kind, expires} for a session token or the program token; None when it is not valid."""
+        if not token:
+            return None
+        if self.api_token and hmac.compare_digest(token, self.api_token):
+            return {"name": "api", "role": "admin", "kind": "token", "expires": None}
+        s = self.store._one("SELECT * FROM sessions WHERE token=?", (_h(token),))
+        if not s or s["expires"] < time.time():
+            return None
+        return {"name": s["who"], "role": s["role"], "kind": s["kind"], "expires": s["expires"]}
+
+    # ---- break glass
+    def glass_issue(self, role="operator", minutes=30, by="console"):
+        """Make a one-time code. Run from the machine itself (the command line needs the data folder)."""
+        if role not in ("operator", "admin"):
+            raise AuthError("A break-glass code must be for the operator or admin role.")
+        if not 1 <= int(minutes) <= 240:
+            raise AuthError("A break-glass session must last 1 to 240 minutes.")
+        code = "-".join("".join(secrets.choice(GLASS_WORDS) for _ in range(4)) for _ in range(3))
+        now = time.time()
+        self.store._run("INSERT INTO glass (code, role, created, expires, minutes) VALUES (?,?,?,?,?)", (_h(code), role, now, now + GLASS_CODE_S, int(minutes)))
+        self.store.audit(by, "break-glass code issued", "%s, %d minutes" % (role, int(minutes)))
+        return code
+
+    def glass_redeem(self, code, where="?"):
+        code = (code or "").strip().upper()
+        g = self.store._one("SELECT * FROM glass WHERE code=?", (_h(code),))
+        if not g or g["used"] or g["expires"] < time.time():
+            self.store.audit(where, "break-glass code refused")
+            raise AuthError("That code is not valid. Each code works once, within 15 minutes of being issued.")
+        self.store._run("UPDATE glass SET used=? WHERE code=?", (time.time(), g["code"]))
+        self.store.audit(where, "BREAK GLASS used", "%s for %d minutes" % (g["role"], g["minutes"]))
+        self.store.set_pref("glass_unreviewed", (self.store.pref("glass_unreviewed") or 0) + 1)
+        return self._session(None, g["role"], "breakglass", "break-glass", g["minutes"] * 60)
+
+    def glass_reviewed(self, by):
+        self.store.set_pref("glass_unreviewed", 0)
+        self.store.audit(by, "break-glass use reviewed")

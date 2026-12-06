@@ -1,0 +1,537 @@
+"""The one database. Every packet a radio hears or sends is written to the packet log first; nodes, positions,
+messages and readings are the facts a driver read out of that packet, written in the same transaction.
+
+Schema changes are numbered steps, each with the way back, so a step can be undone (Store.migrate(to=n))."""
+import json, os, sqlite3, threading, time
+
+# (up, down). Never edit a step that has shipped: add a new one.
+STEPS = [
+    ("""
+CREATE TABLE radios (id TEXT PRIMARY KEY, protocol TEXT NOT NULL, conn TEXT NOT NULL, label TEXT, color TEXT,
+  enabled INTEGER DEFAULT 1, created REAL);
+CREATE TABLE packets (id INTEGER PRIMARY KEY AUTOINCREMENT, radio_id TEXT NOT NULL, t REAL NOT NULL, dir TEXT NOT NULL,
+  via TEXT NOT NULL DEFAULT 'radio', src TEXT, dst TEXT, channel INTEGER, kind TEXT, packet_id TEXT, hops INTEGER,
+  hop_limit INTEGER, snr REAL, rssi REAL, size INTEGER, raw BLOB, info TEXT);
+CREATE INDEX packets_radio ON packets (radio_id, id);
+CREATE TABLE nodes (radio_id TEXT NOT NULL, node_id TEXT NOT NULL, long_name TEXT, short_name TEXT, hw TEXT, role TEXT,
+  public_key TEXT, nickname TEXT, color TEXT, owned INTEGER DEFAULT 0, notes TEXT, pin_lat REAL, pin_lon REAL,
+  person_id INTEGER, last_heard REAL, lat REAL, lon REAL, alt REAL, pos_time REAL, precision INTEGER, battery REAL,
+  voltage REAL, snr REAL, rssi REAL, hops INTEGER, via TEXT, first_seen REAL, PRIMARY KEY (radio_id, node_id));
+CREATE TABLE positions (id INTEGER PRIMARY KEY AUTOINCREMENT, radio_id TEXT NOT NULL, node_id TEXT NOT NULL, t REAL,
+  lat REAL, lon REAL, alt REAL, channel INTEGER, precision INTEGER, source TEXT, packet INTEGER);
+CREATE INDEX positions_node_t ON positions (radio_id, node_id, t);
+CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, radio_id TEXT NOT NULL, t REAL, direction TEXT,
+  channel INTEGER, peer TEXT, from_id TEXT, from_name TEXT, text TEXT, packet_id TEXT, ack TEXT, snr REAL,
+  hops INTEGER, seen INTEGER DEFAULT 0, relay TEXT, reply_to TEXT, emoji INTEGER DEFAULT 0, via TEXT, packet INTEGER);
+CREATE INDEX messages_radio ON messages (radio_id, id);
+CREATE INDEX messages_packet ON messages (radio_id, packet_id);
+CREATE TABLE metrics (radio_id TEXT NOT NULL, node_id TEXT NOT NULL, t REAL NOT NULL, key TEXT NOT NULL, value REAL);
+CREATE INDEX metrics_node_t ON metrics (radio_id, node_id, key, t);
+CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL,
+  pw TEXT NOT NULL, disabled INTEGER DEFAULT 0, created REAL);
+CREATE TABLE sessions (token TEXT PRIMARY KEY, account_id INTEGER, role TEXT NOT NULL, kind TEXT NOT NULL,
+  who TEXT NOT NULL, created REAL, expires REAL);
+CREATE TABLE glass (code TEXT PRIMARY KEY, role TEXT NOT NULL, created REAL, expires REAL, minutes INTEGER, used REAL);
+CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, t REAL, who TEXT, what TEXT, detail TEXT);
+""", """
+DROP TABLE audit; DROP TABLE glass; DROP TABLE sessions; DROP TABLE accounts; DROP TABLE prefs; DROP TABLE metrics;
+DROP TABLE messages; DROP TABLE positions; DROP TABLE nodes; DROP TABLE packets; DROP TABLE radios;
+"""),
+    ("""
+CREATE TABLE channel_lib (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key_b64 TEXT NOT NULL, notes TEXT,
+  created REAL, UNIQUE (name, key_b64));
+CREATE TABLE people (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color TEXT, notes TEXT, created REAL);
+CREATE TABLE bridges (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, enabled INTEGER DEFAULT 1, per_minute INTEGER DEFAULT 6,
+  created REAL, a_radio TEXT NOT NULL, a_index INTEGER, a_name TEXT, a_fp TEXT NOT NULL, a_tag TEXT, a_send INTEGER DEFAULT 1,
+  b_radio TEXT NOT NULL, b_index INTEGER, b_name TEXT, b_fp TEXT NOT NULL, b_tag TEXT, b_send INTEGER DEFAULT 1);
+CREATE TABLE hooks (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, kinds TEXT, secret TEXT, enabled INTEGER DEFAULT 1,
+  created REAL, last_t REAL, last_result TEXT);
+""", """
+DROP TABLE hooks; DROP TABLE bridges; DROP TABLE people; DROP TABLE channel_lib;
+"""),
+    ("""
+CREATE TABLE routes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, profile TEXT, stops TEXT NOT NULL, line TEXT NOT NULL,
+  length_m REAL, ascend_m REAL, time_s REAL, created REAL, who TEXT);
+""", """
+DROP TABLE routes;
+"""),
+    ("ALTER TABLE radios ADD COLUMN stick TEXT;", "ALTER TABLE radios DROP COLUMN stick;"),      # the USB transceiver a radio lives on, if any
+    ("""
+CREATE TABLE scheduled (id INTEGER PRIMARY KEY AUTOINCREMENT, radio_id TEXT NOT NULL, channel INTEGER, peer TEXT, text TEXT NOT NULL,
+  at REAL NOT NULL, every_s INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1, last_t REAL, last_result TEXT, who TEXT, created REAL);
+""", """
+DROP TABLE scheduled;
+"""),
+    ("ALTER TABLE radios ADD COLUMN options TEXT;", "ALTER TABLE radios DROP COLUMN options;"),    # a driver's own settings, sealed (an MQTT password is among them)
+    ("""
+CREATE TABLE waypoints (radio_id TEXT NOT NULL, wp_id TEXT NOT NULL, name TEXT, description TEXT, lat REAL, lon REAL, icon TEXT, expire REAL,
+  locked_to TEXT, from_id TEXT, channel INTEGER, t REAL, PRIMARY KEY (radio_id, wp_id));
+""", """
+DROP TABLE waypoints;
+"""),
+    ("""
+CREATE TABLE incidents (id INTEGER PRIMARY KEY AUTOINCREMENT, radio_id TEXT NOT NULL, channel INTEGER, peer TEXT, from_id TEXT, from_name TEXT, mine INTEGER DEFAULT 0,
+  severity INTEGER, codes TEXT, text TEXT, words TEXT, pax INTEGER, lat REAL, lon REAL, drill INTEGER DEFAULT 0, t REAL, state TEXT DEFAULT 'open',
+  acks INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, last_t REAL, message_id INTEGER, note TEXT);
+""", """
+DROP TABLE incidents;
+"""),
+    ("""
+CREATE TABLE plugins (id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 0, granted TEXT);
+CREATE TABLE plugin_store (plugin TEXT NOT NULL, account TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY (plugin, account, key));
+""", """
+DROP TABLE plugin_store;
+DROP TABLE plugins;
+"""),
+    ("""
+CREATE TABLE wardrive (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, t REAL NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, alt REAL,
+  radio_id TEXT, src TEXT, kind TEXT, snr REAL, rssi REAL, hops INTEGER);
+CREATE INDEX wardrive_session ON wardrive (session, t);
+""", """
+DROP TABLE wardrive;
+"""),
+    ("""
+ALTER TABLE nodes ADD COLUMN icon TEXT;
+ALTER TABLE nodes ADD COLUMN picture TEXT;
+""", """
+ALTER TABLE nodes DROP COLUMN picture;
+ALTER TABLE nodes DROP COLUMN icon;
+"""),
+    ("""
+ALTER TABLE nodes ADD COLUMN team INTEGER DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN tags TEXT;
+""", """
+ALTER TABLE nodes DROP COLUMN tags;
+ALTER TABLE nodes DROP COLUMN team;
+"""),
+    ("""
+CREATE TABLE drawings (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, kind TEXT NOT NULL, color TEXT, geometry TEXT NOT NULL, note TEXT, who TEXT, t REAL, updated REAL);
+""", """
+DROP TABLE drawings;
+"""),
+    ("""
+CREATE TABLE bulletins (id INTEGER PRIMARY KEY AUTOINCREMENT, board TEXT NOT NULL, text TEXT NOT NULL, who TEXT, via TEXT, radio_id TEXT, node_id TEXT, t REAL NOT NULL);
+CREATE INDEX bulletins_board_t ON bulletins (board, t);
+""", """
+DROP TABLE bulletins;
+"""),
+    ("""
+CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, radio_id TEXT NOT NULL, peer TEXT NOT NULL, status TEXT NOT NULL, side TEXT, state TEXT NOT NULL,
+  note TEXT, who TEXT, t REAL NOT NULL, updated REAL NOT NULL);
+CREATE INDEX games_kind ON games (kind, updated);
+""", """
+DROP TABLE games;
+"""),
+    ("""
+ALTER TABLE routes ADD COLUMN planner TEXT;
+ALTER TABLE routes ADD COLUMN updated REAL;
+""", """
+ALTER TABLE routes DROP COLUMN updated;
+ALTER TABLE routes DROP COLUMN planner;
+"""),       # what brings a route back into the planner for editing, and when it was last changed
+]
+
+NODE_HEARD = ("long_name", "short_name", "hw", "role", "public_key", "battery", "voltage", "snr", "rssi", "hops", "via")
+NODE_USER = ("nickname", "color", "owned", "notes", "pin_lat", "pin_lon", "person_id", "icon", "picture", "team", "tags")
+PREFIX = {"meshtastic": "mt", "meshcore": "mc", "meshtastic-mqtt": "mq", "reticulum": "rn", "meshcom": "mx", "lora-sdr": "sd", "aprs": "ap", "sms": "sm", "iridium": "ir", "adsb": "ac", "ais": "sh", "demo": "dm"}
+PIN_WINDOW_S = 3600          # the pin is the most precise position of the last hour
+
+
+class Store:
+    def __init__(self, path, packet_cap=50000):
+        if path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.packet_cap = packet_cap
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        if path != ":memory:":
+            os.chmod(path, 0o600)                # it holds channel keys
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA foreign_keys=ON")
+        self._since_prune = {}
+        self._signal_at = {}
+        self.migrate()
+
+    # ---- plumbing
+    def _all(self, sql, args=()):
+        with self._lock:
+            return [dict(r) for r in self._db.execute(sql, args).fetchall()]
+
+    def _one(self, sql, args=()):
+        with self._lock:
+            r = self._db.execute(sql, args).fetchone()
+            return dict(r) if r else None
+
+    def _run(self, sql, args=()):
+        with self._lock:
+            return self._db.execute(sql, args)
+
+    class _Tx:
+        def __init__(self, store):
+            self.s = store
+
+        def __enter__(self):
+            self.s._lock.acquire()
+            self.s._db.execute("BEGIN IMMEDIATE")
+            return self.s._db
+
+        def __exit__(self, kind, exc, tb):
+            try:
+                self.s._db.execute("ROLLBACK" if kind else "COMMIT")
+            finally:
+                self.s._lock.release()
+
+    def tx(self):
+        return Store._Tx(self)
+
+    def version(self):
+        with self._lock:                         # every use of the one connection takes its turn
+            return self._db.execute("PRAGMA user_version").fetchone()[0]
+
+    def migrate(self, to=None):
+        """Bring the schema to step `to` (default: the newest), forwards or backwards."""
+        to = len(STEPS) if to is None else to
+        if not 0 <= to <= len(STEPS):
+            raise ValueError("no schema step %r" % to)
+        have = self.version()
+        if have > len(STEPS):
+            raise RuntimeError("this database is from a newer version of the program (step %d, this one knows %d)" % (have, len(STEPS)))
+        while have != to:
+            step = STEPS[have][0] if have < to else STEPS[have - 1][1]
+            nxt = have + 1 if have < to else have - 1
+            with self._lock:
+                self._db.executescript("BEGIN;" + step + ("PRAGMA user_version=%d;COMMIT;" % nxt))
+            have = nxt
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    # ---- prefs, audit
+    def pref(self, key, default=None):
+        r = self._one("SELECT value FROM prefs WHERE key=?", (key,))
+        return json.loads(r["value"]) if r else default
+
+    def set_pref(self, key, value):
+        self._run("INSERT INTO prefs (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
+
+    def audit(self, who, what, detail=""):
+        self._run("INSERT INTO audit (t, who, what, detail) VALUES (?,?,?,?)", (time.time(), who, what, detail))
+
+    def audit_list(self, limit=200):
+        return self._all("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,))
+
+    # ---- radios
+    def radios(self):
+        return self._all("SELECT * FROM radios ORDER BY created, id")
+
+    def radio(self, radio_id):
+        return self._one("SELECT * FROM radios WHERE id=?", (radio_id,))
+
+    def add_radio(self, protocol, conn, label=None):
+        """Ids are mt1, mc1, ... and are never given to another radio, even after one is removed."""
+        with self.tx():
+            n = (self.pref("radio_seq." + protocol) or 0) + 1
+            self.set_pref("radio_seq." + protocol, n)
+            rid = "%s%d" % (PREFIX.get(protocol, protocol[:2]), n)
+            self._db.execute("INSERT INTO radios (id, protocol, conn, label, created) VALUES (?,?,?,?,?)", (rid, protocol, conn, label or rid, time.time()))
+        return self.radio(rid)
+
+    def update_radio(self, radio_id, **fields):
+        for k, v in fields.items():
+            if k not in ("label", "color", "enabled", "conn"):
+                raise ValueError(k)
+            self._run("UPDATE radios SET %s=? WHERE id=?" % k, (v, radio_id))
+        return self.radio(radio_id)
+
+    def remove_radio(self, radio_id):
+        with self.tx() as db:
+            db.execute("DELETE FROM bridges WHERE a_radio=? OR b_radio=?", (radio_id, radio_id))
+            db.execute("DELETE FROM scheduled WHERE radio_id=?", (radio_id,))
+            db.execute("DELETE FROM prefs WHERE key=?", ("chans:" + radio_id,))
+            for t in ("packets", "nodes", "positions", "messages", "metrics", "waypoints", "incidents"):
+                db.execute("DELETE FROM %s WHERE radio_id=?" % t, (radio_id,))
+            db.execute("DELETE FROM radios WHERE id=?", (radio_id,))
+
+    # ---- the packet log and what is read out of it
+    def record_packet(self, radio_id, pkt):
+        """Store one packet and its facts. Returns the events to announce: [(kind, data)]."""
+        t = pkt.get("t") or time.time()
+        raw = pkt.get("raw")
+        events = []
+        with self.tx() as db:
+            if pkt.get("nolog"):                # facts with no packet behind them (what a radio already knew on connect)
+                for f in pkt.get("facts") or ():
+                    events.extend(self._fact(db, radio_id, None, t, pkt, f))
+                return events
+            cur = db.execute(
+                "INSERT INTO packets (radio_id, t, dir, via, src, dst, channel, kind, packet_id, hops, hop_limit, snr, rssi, size, raw, info) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (radio_id, t, pkt.get("dir", "rx"), pkt.get("via", "radio"), pkt.get("src"), pkt.get("dst"), pkt.get("channel"), pkt.get("kind"),
+                 _s(pkt.get("packet_id")), pkt.get("hops"), pkt.get("hop_limit"), pkt.get("snr"), pkt.get("rssi"),
+                 pkt.get("size", len(raw) if raw else None), raw, json.dumps(pkt["info"]) if pkt.get("info") is not None else None))
+            row = cur.lastrowid
+            events.append(("packet", self._packet_row(db, row)))
+            for f in pkt.get("facts") or ():
+                events.extend(self._fact(db, radio_id, row, t, pkt, f))
+            n = self._since_prune.get(radio_id, 0) + 1
+            if n >= 500:
+                n = 0
+                db.execute("DELETE FROM packets WHERE radio_id=? AND id <= (SELECT id FROM packets WHERE radio_id=? ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                           (radio_id, radio_id, self.packet_cap))
+            self._since_prune[radio_id] = n
+        return events
+
+    def _packet_row(self, db, row):
+        r = dict(db.execute("SELECT id, radio_id, t, dir, via, src, dst, channel, kind, packet_id, hops, hop_limit, snr, rssi, size, info FROM packets WHERE id=?", (row,)).fetchone())
+        r["info"] = json.loads(r["info"]) if r["info"] else None
+        return r
+
+    def _fact(self, db, radio_id, row, t, pkt, f):
+        kind = f.get("fact")
+        if kind == "node":
+            return [("node", self._upsert_node(db, radio_id, f["node_id"], t, f))]
+        if kind == "position":
+            ft = f.get("t") or t
+            if f.get("once") and db.execute("SELECT 1 FROM positions WHERE radio_id=? AND node_id=? AND t>=?", (radio_id, f["node_id"], ft)).fetchone():
+                return []                       # already have this one, or a newer one
+            db.execute("INSERT INTO positions (radio_id, node_id, t, lat, lon, alt, channel, precision, source, packet) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (radio_id, f["node_id"], ft, f["lat"], f["lon"], f.get("alt"), f.get("channel", pkt.get("channel")), f.get("precision"), f.get("source", "radio"), row))
+            node = self._upsert_node(db, radio_id, f["node_id"], t, {"heard": f.get("source", "radio") == "radio"})
+            best = db.execute("SELECT lat, lon, alt, t, precision FROM positions WHERE radio_id=? AND node_id=? AND t>=? "
+                              "ORDER BY COALESCE(precision, 32) DESC, t DESC LIMIT 1", (radio_id, f["node_id"], ft - PIN_WINDOW_S)).fetchone()
+            if best:
+                db.execute("UPDATE nodes SET lat=?, lon=?, alt=?, pos_time=?, precision=? WHERE radio_id=? AND node_id=?",
+                           (best["lat"], best["lon"], best["alt"], best["t"], best["precision"], radio_id, f["node_id"]))
+                node = dict(db.execute("SELECT * FROM nodes WHERE radio_id=? AND node_id=?", (radio_id, f["node_id"])).fetchone())
+            return [("node", node)]
+        if kind == "message":
+            if not f.get("from_name") and f.get("from_id"):
+                n = db.execute("SELECT long_name, short_name FROM nodes WHERE radio_id=? AND node_id=?", (radio_id, f["from_id"])).fetchone()
+                f = dict(f, from_name=(n["long_name"] or n["short_name"]) if n else None)
+            cur = db.execute(
+                "INSERT INTO messages (radio_id, t, direction, channel, peer, from_id, from_name, text, packet_id, ack, snr, hops, seen, relay, reply_to, emoji, via, packet) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (radio_id, t, f.get("direction", "rx"), f.get("channel"), f.get("peer"), f.get("from_id"), f.get("from_name"), f.get("text", ""),
+                 _s(f.get("packet_id", pkt.get("packet_id"))), f.get("ack"), pkt.get("snr"), pkt.get("hops"), 1 if f.get("direction") == "tx" else 0,
+                 f.get("relay"), _s(f.get("reply_to")), 1 if f.get("emoji") else 0, pkt.get("via", "radio"), row))
+            return [("message", dict(db.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone()))]
+        if kind == "waypoint":
+            if f.get("deleted") or (f.get("expire") and f["expire"] < t):
+                db.execute("DELETE FROM waypoints WHERE radio_id=? AND wp_id=?", (radio_id, str(f["wp_id"])))
+            else:
+                db.execute("INSERT OR REPLACE INTO waypoints (radio_id, wp_id, name, description, lat, lon, icon, expire, locked_to, from_id, channel, t) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (radio_id, str(f["wp_id"]), f.get("name"), f.get("description"), f["lat"], f["lon"], f.get("icon"), f.get("expire") or None,
+                            f.get("locked_to"), f.get("from_id") or pkt.get("src"), f.get("channel", pkt.get("channel")), t))
+            return [("waypoints", None)]
+        if kind == "metric":
+            for k, v in (f.get("values") or {}).items():
+                if v is not None:
+                    db.execute("INSERT INTO metrics (radio_id, node_id, t, key, value) VALUES (?,?,?,?,?)", (radio_id, f["node_id"], f.get("t") or t, k, float(v)))
+            return []
+        if kind == "ack":
+            db.execute("UPDATE messages SET ack=? WHERE radio_id=? AND packet_id=? AND direction='tx'", (f["ack"], radio_id, _s(f["packet_id"])))
+            r = db.execute("SELECT * FROM messages WHERE radio_id=? AND packet_id=? AND direction='tx' ORDER BY id DESC LIMIT 1", (radio_id, _s(f["packet_id"]))).fetchone()
+            return [("message", dict(r))] if r else []
+        raise ValueError("unknown fact %r" % kind)
+
+    def _upsert_node(self, db, radio_id, node_id, t, f):
+        db.execute("INSERT OR IGNORE INTO nodes (radio_id, node_id, first_seen) VALUES (?,?,?)", (radio_id, node_id, t))
+        sets, args = [], []
+        for k in NODE_HEARD:
+            if f.get(k) is not None:
+                sets.append(k + "=?")
+                args.append(f[k])
+        if f.get("heard", True):
+            sets.append("last_heard=?")
+            args.append(f.get("last_heard") or t)
+        if sets:
+            db.execute("UPDATE nodes SET %s WHERE radio_id=? AND node_id=?" % ", ".join(sets), args + [radio_id, node_id])
+        if f.get("snr") is not None and t - self._signal_at.get((radio_id, node_id), 0) >= 600:      # a signal reading at most every ten minutes
+            self._signal_at[(radio_id, node_id)] = t
+            for k in ("snr", "rssi"):
+                if f.get(k) is not None:
+                    db.execute("INSERT INTO metrics (radio_id, node_id, t, key, value) VALUES (?,?,?,?,?)", (radio_id, node_id, t, k, float(f[k])))
+        return dict(db.execute("SELECT * FROM nodes WHERE radio_id=? AND node_id=?", (radio_id, node_id)).fetchone())
+
+    def packets(self, radio_id, before=None, limit=200):
+        rows = self._all("SELECT id, radio_id, t, dir, via, src, dst, channel, kind, packet_id, hops, hop_limit, snr, rssi, size, info FROM packets "
+                         "WHERE radio_id=? AND id < ? ORDER BY id DESC LIMIT ?", (radio_id, before or 1 << 62, min(int(limit), 1000)))
+        for r in rows:
+            r["info"] = json.loads(r["info"]) if r["info"] else None
+        return rows
+
+    # ---- nodes
+    def nodes(self, radio_id=None):
+        if radio_id:
+            return self._all("SELECT * FROM nodes WHERE radio_id=? ORDER BY last_heard DESC", (radio_id,))
+        return self._all("SELECT * FROM nodes ORDER BY last_heard DESC")
+
+    def node(self, radio_id, node_id):
+        return self._one("SELECT * FROM nodes WHERE radio_id=? AND node_id=?", (radio_id, node_id))
+
+    def edit_node(self, radio_id, node_id, **fields):
+        for k, v in fields.items():
+            if k not in NODE_USER:
+                raise ValueError(k)
+            self._run("UPDATE nodes SET %s=? WHERE radio_id=? AND node_id=?" % k, (v, radio_id, node_id))
+        return self.node(radio_id, node_id)
+
+    def forget_node(self, radio_id, node_id):
+        with self.tx() as db:
+            for t in ("nodes", "positions", "metrics"):
+                db.execute("DELETE FROM %s WHERE radio_id=? AND node_id=?" % t, (radio_id, node_id))
+
+    # ---- plugins: which are switched on, and what each keeps
+    def plugin_rows(self):
+        return self._all("SELECT * FROM plugins")
+
+    def plugin_set(self, pid, enabled, granted):
+        with self.tx() as db:
+            db.execute("INSERT INTO plugins (id, enabled, granted) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, granted=excluded.granted",
+                       (pid, 1 if enabled else 0, granted))
+
+    def plugin_forget(self, pid):
+        with self.tx() as db:
+            db.execute("DELETE FROM plugins WHERE id=?", (pid,))
+            db.execute("DELETE FROM plugin_store WHERE plugin=?", (pid,))
+
+    def plugin_kept(self, pid, account):
+        return self._all("SELECT key, value FROM plugin_store WHERE plugin=? AND account=?", (pid, account))
+
+    def plugin_keep(self, pid, account, key, value):
+        with self.tx() as db:
+            if value is None:
+                db.execute("DELETE FROM plugin_store WHERE plugin=? AND account=? AND key=?", (pid, account, key))
+            else:
+                db.execute("INSERT INTO plugin_store (plugin, account, key, value) VALUES (?,?,?,?) ON CONFLICT(plugin, account, key) DO UPDATE SET value=excluded.value",
+                           (pid, account, key, value))
+
+    def tracks(self, radio_id, hours=24, node_id=None):
+        sql, args = "SELECT node_id, t, lat, lon, alt, channel, precision FROM positions WHERE radio_id=? AND t>=?", [radio_id, time.time() - hours * 3600]
+        if node_id:
+            sql += " AND node_id=?"
+            args.append(node_id)
+        return self._all(sql + " ORDER BY t", args)
+
+    def history(self, radio_id, node_id, hours=168):
+        """Readings over time, one row per moment: [{t, <key>: value, ...}]."""
+        out = {}
+        for r in self._all("SELECT t, key, value FROM metrics WHERE radio_id=? AND node_id=? AND t>=? ORDER BY t", (radio_id, node_id, time.time() - hours * 3600)):
+            out.setdefault(r["t"], {"t": r["t"]})[r["key"]] = r["value"]
+        return list(out.values())
+
+    # ---- messages
+    def messages(self, radio_id, channel=None, peer=None, before=None, limit=200):
+        sql, args = "SELECT * FROM messages WHERE radio_id=?", [radio_id]
+        if peer is not None:
+            sql += " AND peer=?"
+            args.append(peer)
+        else:
+            sql += " AND peer IS NULL AND channel=?"
+            args.append(channel or 0)
+        if before:
+            sql += " AND id<?"
+            args.append(before)
+        return list(reversed(self._all(sql + " ORDER BY id DESC LIMIT ?", args + [min(int(limit), 1000)])))
+
+    def message(self, message_id):
+        return self._one("SELECT * FROM messages WHERE id=?", (message_id,))
+
+    def mark_seen(self, radio_id, channel=None, peer=None):
+        if peer is not None:
+            self._run("UPDATE messages SET seen=1 WHERE radio_id=? AND peer=? AND seen=0", (radio_id, peer))
+        else:
+            self._run("UPDATE messages SET seen=1 WHERE radio_id=? AND peer IS NULL AND channel=? AND seen=0", (radio_id, channel or 0))
+
+    def delete_messages(self, radio_id, channel=None, peer=None):
+        if peer is not None:
+            return self._run("DELETE FROM messages WHERE radio_id=? AND peer=?", (radio_id, peer)).rowcount
+        return self._run("DELETE FROM messages WHERE radio_id=? AND peer IS NULL AND channel=?", (radio_id, channel or 0)).rowcount
+
+    def threads(self, radio_id=None):
+        """Every conversation with its last message and unread count."""
+        where, args = ("WHERE radio_id=?", [radio_id]) if radio_id else ("", [])
+        rows = self._all("SELECT radio_id, channel, peer, MAX(id) AS last_id, SUM(seen=0) AS unread FROM "
+                         "(SELECT id, radio_id, CASE WHEN peer IS NULL THEN channel END AS channel, peer, seen FROM messages %s) "
+                         "GROUP BY radio_id, channel, peer ORDER BY last_id DESC" % where, args)
+        for r in rows:
+            r["last"] = self.message(r.pop("last_id"))
+        return rows
+
+    def waypoints(self, radio_id=None):
+        now = time.time()
+        self._run("DELETE FROM waypoints WHERE expire IS NOT NULL AND expire>0 AND expire<?", (now,))
+        if radio_id:
+            return self._all("SELECT * FROM waypoints WHERE radio_id=? ORDER BY t DESC", (radio_id,))
+        return self._all("SELECT * FROM waypoints ORDER BY t DESC")
+
+    def channel_members(self, radio_id, channel):
+        """Node ids heard on that channel: anyone who spoke or gave a position there."""
+        rows = self._all("SELECT DISTINCT from_id AS n FROM messages WHERE radio_id=? AND peer IS NULL AND channel=? AND from_id IS NOT NULL AND direction='rx' "
+                         "UNION SELECT DISTINCT node_id FROM positions WHERE radio_id=? AND channel=?", (radio_id, channel, radio_id, channel))
+        return [r["n"] for r in rows]
+
+    def channel_positions(self, radio_id, channel):
+        """{node_id: {lat, lon, alt, t, precision}}: each node's latest position as it gave it on that channel."""
+        rows = self._all("SELECT node_id, lat, lon, alt, t, precision FROM positions WHERE radio_id=? AND channel=? ORDER BY t", (radio_id, channel))
+        return {r.pop("node_id"): r for r in rows}
+
+    def shift_channels(self, radio_id, removed):
+        """A removed Meshtastic slot: its messages go, and what was stored for the higher slots moves down with them."""
+        with self.tx() as db:
+            db.execute("DELETE FROM messages WHERE radio_id=? AND peer IS NULL AND channel=?", (radio_id, removed))
+            db.execute("UPDATE messages SET channel=channel-1 WHERE radio_id=? AND peer IS NULL AND channel>?", (radio_id, removed))
+            db.execute("UPDATE positions SET channel=channel-1 WHERE radio_id=? AND channel>?", (radio_id, removed))
+
+    def export(self, radio_id=None, days=None):
+        sql, args = "SELECT * FROM messages WHERE 1=1", []
+        if radio_id:
+            sql += " AND radio_id=?"
+            args.append(radio_id)
+        if days:
+            sql += " AND t>=?"
+            args.append(time.time() - float(days) * 86400)
+        return self._all(sql + " ORDER BY id", args)
+
+    # ---- people (one person, nodes on several radios)
+    def people(self):
+        out = self._all("SELECT * FROM people ORDER BY name")
+        for p in out:
+            p["nodes"] = [{"radio": r["radio_id"], "node_id": r["node_id"]} for r in self._all("SELECT radio_id, node_id FROM nodes WHERE person_id=?", (p["id"],))]
+        return out
+
+    def add_person(self, name, nodes=()):
+        pid = self._run("INSERT INTO people (name, created) VALUES (?,?)", (name, time.time())).lastrowid
+        self.link_person(pid, add=nodes)
+        return pid
+
+    def link_person(self, pid, add=(), remove=()):
+        for n in add or ():
+            self._run("UPDATE nodes SET person_id=? WHERE radio_id=? AND node_id=?", (pid, n["radio"], n["node_id"]))
+        for n in remove or ():
+            self._run("UPDATE nodes SET person_id=NULL WHERE radio_id=? AND node_id=? AND person_id=?", (n["radio"], n["node_id"], pid))
+
+    def edit_person(self, pid, **fields):
+        for k, v in fields.items():
+            if k not in ("name", "color", "notes"):
+                raise ValueError(k)
+            self._run("UPDATE people SET %s=? WHERE id=?" % k, (v, pid))
+
+    def remove_person(self, pid):
+        with self.tx() as db:
+            db.execute("UPDATE nodes SET person_id=NULL WHERE person_id=?", (pid,))
+            db.execute("DELETE FROM people WHERE id=?", (pid,))
+
+    def search(self, q, radio_id=None, limit=200):
+        sql, args = "SELECT * FROM messages WHERE text LIKE ? ESCAPE '\\'", ["%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"]
+        if radio_id:
+            sql += " AND radio_id=?"
+            args.append(radio_id)
+        return self._all(sql + " ORDER BY id DESC LIMIT ?", args + [limit])
+
+
+def _s(v):
+    return None if v is None else str(v)

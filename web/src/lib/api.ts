@@ -1,0 +1,37 @@
+// Every call the page makes to the server. Errors carry the server's own words for a person.
+export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const r = await fetch(path, {
+    method,
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: 'same-origin',
+  })
+  if (r.status === 401 && !path.startsWith('/api/login')) {
+    window.dispatchEvent(new Event('meshfu-signed-out'))
+  }
+  if (!r.ok) {
+    let words = r.statusText
+    try { words = (await r.json()).detail || words } catch { /* not JSON */ }
+    throw new Error(words)
+  }
+  return r.json()
+}
+
+export type LiveEvent = { radio: string | null; kind: string; data: any; t: number }
+
+/** The live event feed. Reconnects by itself; `onGap` is called after a reconnect, when state must be read again. */
+export function live(onEvent: (e: LiveEvent) => void, onGap: () => void, onState: (up: boolean) => void): () => void {
+  let sock: WebSocket | null = null
+  let stopped = false
+  let wait = 1000
+  let first = true
+  const open = () => {
+    if (stopped) return
+    sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws')
+    sock.onopen = () => { onState(true); wait = 1000; if (!first) onGap(); first = false }
+    sock.onmessage = (m) => { try { onEvent(JSON.parse(m.data)) } catch { /* ignore */ } }
+    sock.onclose = () => { onState(false); if (!stopped) setTimeout(open, wait); wait = Math.min(wait * 2, 15000) }
+  }
+  open()
+  return () => { stopped = true; sock?.close() }
+}

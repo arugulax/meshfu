@@ -1,0 +1,359 @@
+<script lang="ts">
+  import { app, attempt, radioColor, say, ago } from '../lib/state.svelte'
+  import { api } from '../lib/api'
+
+  const admin = $derived(app.me.role === 'admin')
+  let protocol = $state(''), conn = $state(''), label = $state(''), busy = $state(false)
+  const kinds = $derived(Object.entries(app.config?.protocols || {}) as [string, string][])
+  // every kind of radio is in the program; a kind is switched on (by an administrator) before a radio of it can be added
+  let kindsList = $state<any[]>([]), switching = $state('')
+  const loadKinds = () => api('/api/kinds').then((v) => (kindsList = v)).catch(() => {})
+  loadKinds()
+  const needs = $derived(kindsList.find((k) => k.id === protocol && !k.on))
+  async function switchOn(k: any) {
+    if (k.accept && !confirm(k.accept + '\n\nSwitch this kind of radio on?')) return
+    switching = k.id
+    const out = await attempt(() => api('/api/kinds/' + k.id, 'POST', { accept: !!k.accept }))
+    switching = ''
+    if (out) { kindsList = out; say(k.name + ' is switched on.') }
+  }
+  $effect(() => { if (!protocol && kinds.length) protocol = kinds[0][0] })
+  const ICON: Record<string, string> = { meshtastic: '📡', meshcore: '🛰️', 'meshtastic-mqtt': '☁️', reticulum: '🕸️', meshcom: '📻', 'lora-sdr': '📶', aprs: '📍', sms: '📱', iridium: '🛰️', adsb: '✈️', ais: '🚢', demo: '🧪' }
+  const ABOUT: Record<string, string> = {
+    meshtastic: 'A Meshtastic node connected to this server by USB, network or Bluetooth.',
+    meshcore: 'A MeshCore companion radio connected by USB, network or Bluetooth.',
+    'meshtastic-mqtt': 'Meshtastic traffic from an MQTT broker. No radio needed.',
+    reticulum: 'A Reticulum node (rnsd or a radio head) reached over the network. Direct conversations only.',
+    demo: 'A simulated radio with a few nodes, for trying things out.',
+    'lora-sdr': 'Meshtastic heard with a software-defined radio and a LoRa decoder. Hears every packet in range on its frequency. Receive only.',
+    meshcom: 'A MeshCom node that passes what it hears to this server over UDP. Receive only: nothing is transmitted, so no license is needed.',
+    aprs: 'Amateur radio positions and messages, from the APRS internet service or from a radio modem (Direwolf). Receive only unless you hold an amateur license and give your call sign.',
+    sms: 'Text messages through a cellular modem in this server. Each phone number becomes a conversation.',
+    iridium: 'Short texts by satellite through a RockBLOCK or similar modem. Works anywhere with open sky; every exchange uses a credit.',
+    adsb: 'Aircraft from an ADS-B decoder (dump1090, readsb or tar1090) on this server or another one. Receive only.',
+    ais: 'Ships from an AIS decoder (AIS-catcher, rtl_ais and others) on this server or another one. Receive only.',
+  }
+  // how the radio is reached; the connection string is built from these choices
+  let via = $state<'serial' | 'tcp' | 'ble'>('serial'), port = $state(''), host = $state(''), tcpPort = $state(''), bleAddr = $state(''), advanced = $state(false)
+  const DEFAULT_PORT: Record<string, number> = { meshtastic: 4403, meshcore: 5000, reticulum: 4242 }
+  $effect(() => { void protocol; advanced = false; via = ports.length ? 'serial' : 'tcp' })
+  const BROKERS: Record<string, { name: string; host: string; tls: boolean; user: string; password: string }> = {
+    public: { name: 'Meshtastic public server', host: 'mqtt.meshtastic.org', tls: true, user: 'meshdev', password: 'large4cats' },
+    local: { name: 'Broker on this server', host: '127.0.0.1', tls: false, user: '', password: '' },
+    custom: { name: 'Another broker', host: '', tls: false, user: '', password: '' },
+  }
+  const REGIONS = ['US', 'EU_868', 'EU_433', 'ANZ', 'CN', 'JP', 'KR', 'TW', 'RU', 'IN', 'NZ_865', 'TH', 'UA_868', 'UA_433', 'MY_433', 'MY_919', 'SG_923', 'LORA_24', 'BR_902', 'PH_915']
+  const PRESETS = ['LongFast', 'LongSlow', 'MediumFast', 'MediumSlow', 'ShortFast', 'ShortSlow', 'ShortTurbo', 'LongModerate']
+  let broker = $state('public'), mq = $state({ host: 'mqtt.meshtastic.org', port: '', tls: true, user: 'meshdev', password: 'large4cats', region: 'US', sub: '', listen: true, other: '' })
+  let mqChan = $state<Record<string, boolean>>({ LongFast: true }), lib = $state<any[]>([]), mqLib = $state<Record<number, boolean>>({})
+  function pickBroker(id: string) { broker = id; const b = BROKERS[id]; mq.host = b.host; mq.tls = b.tls; mq.user = b.user; mq.password = b.password; mq.port = '' }
+  let sdrKind = $state('udp')
+  let gw = $state({ kind: 'is', call: '', passcode: '', filter: '', transmit: false, licensed: false, gcall: '', gstation: '', glicensed: false, gtransmit: false, modem: '', allow: '', del: false, group: false, checkMin: '0' })      // APRS, SMS and satellite choices
+  $effect(() => { if ((protocol === 'meshtastic-mqtt' || protocol === 'lora-sdr') && admin) attempt(async () => { lib = await api('/api/library') }) })
+  // aircraft and ships: where the decoder's output is read from
+  const FEEDS: Record<string, [string, string, string][]> = {
+    adsb: [['local', 'Decoder on this server (dump1090 or readsb, port 8080)', 'adsb:http://127.0.0.1:8080/data/aircraft.json'], ['tar1090', 'tar1090 on this server', 'adsb:http://127.0.0.1/tar1090/data/aircraft.json'],
+           ['url', 'Another server: aircraft.json address', ''], ['sbs', 'BaseStation feed over TCP (port 30003)', '']],
+    ais: [['local', 'AIS-catcher on this server (port 8100)', 'ais:http://127.0.0.1:8100/api/ships.json'], ['url', 'Another server: AIS-catcher ships.json address', ''],
+          ['tcp', 'AIS sentences over TCP', ''], ['udp', 'AIS sentences sent to this server by UDP', '']],
+  }
+  let feed = $state('local'), feedUrl = $state('')
+  $effect(() => { void protocol; feed = 'local'; feedUrl = '' })
+  const built = $derived.by(() => {
+    if (protocol === 'meshcom') return 'meshcom:udp:' + (tcpPort || 1799)
+    if (protocol === 'aprs') return gw.kind === 'is' ? `aprs:is:${host || 'rotate.aprs2.net'}:${tcpPort || 14580}` : host ? `aprs:kiss:${host}:${tcpPort || 8001}` : ''
+    if (protocol === 'sms') return 'sms:mm' + (gw.modem.trim() ? ':' + gw.modem.trim() : '')
+    if (protocol === 'iridium') return port ? 'iridium:serial:' + port : ''
+    if (protocol === 'lora-sdr') return sdrKind === 'udp' ? 'sdr:udp:' + (tcpPort || 20000) : host ? `sdr:${sdrKind === 'zmq' ? 'zmq:tcp://' : 'tcp:'}${host}:${tcpPort || 20000}` : ''
+    if (protocol === 'adsb' || protocol === 'ais') {
+      const f = FEEDS[protocol].find((x) => x[0] === feed)!
+      if (f[2]) return f[2]
+      if (feed === 'url') return feedUrl.trim() ? protocol + ':' + feedUrl.trim() : ''
+      if (feed === 'udp') return tcpPort ? `ais:udp:${tcpPort}` : ''
+      return host ? `${protocol}:${feed}:${host}:${tcpPort || (feed === 'sbs' ? 30003 : 10110)}` : ''
+    }
+    if (protocol === 'demo') return 'demo'
+    if (protocol === 'meshtastic-mqtt') return mq.host ? `${mq.tls ? 'mqtts' : 'mqtt'}:${mq.host}${mq.port ? ':' + mq.port : ''}` : ''
+    if (protocol === 'reticulum') return host ? `rns:${host}:${tcpPort || DEFAULT_PORT.reticulum}` : ''
+    if (via === 'serial') return port ? 'serial:' + port : ''
+    if (via === 'ble') return bleAddr ? 'ble:' + bleAddr : ''
+    return host ? `tcp:${host}${tcpPort ? ':' + tcpPort : protocol === 'meshcore' ? ':' + DEFAULT_PORT.meshcore : ''}` : ''
+  })
+  $effect(() => { if (!advanced) conn = built })
+  async function add(e: Event) {
+    e.preventDefault()
+    if (!conn) { say('Choose how the radio is connected first.'); return }
+    busy = true
+    let options: any
+    if (protocol === 'lora-sdr') {
+      const names = [...PRESETS.filter((n) => mqChan[n]), ...mq.other.split(',').map((n) => n.trim()).filter(Boolean)]
+      options = { channels: [...names.map((name) => ({ name, key_b64: 'AQ==' })), ...lib.filter((l) => mqLib[l.id]).map((l) => ({ lib_id: l.id, name: l.name.slice(0, 11) }))] }
+    }
+    if (protocol === 'aprs') options = { call: gw.call.trim() || undefined, passcode: gw.passcode.trim() || undefined, filter: gw.filter.trim() || undefined, transmit: gw.transmit && gw.licensed && !!gw.call.trim(), licensed: gw.licensed,
+      gmrs: gw.kind === 'kiss' && gw.gcall.trim() ? { call: gw.gcall.trim(), station: gw.gstation.trim(), licensed: gw.glicensed, transmit: gw.gtransmit && gw.glicensed } : undefined }
+    if (protocol === 'sms') options = { allow: gw.allow.split(/[,\n]+/).map((n) => n.trim()).filter(Boolean), delete_read: gw.del, group: gw.group }
+    if (protocol === 'iridium') options = { check_min: Number(gw.checkMin) || 0 }
+    if (protocol === 'meshtastic-mqtt') {
+      const names = [...PRESETS.filter((n) => mqChan[n]), ...mq.other.split(',').map((n) => n.trim()).filter(Boolean)]
+      options = { root: 'msh/' + mq.region + (mq.sub.trim() ? '/' + mq.sub.trim().replace(/^\/+|\/+$/g, '') : ''), user: mq.user || undefined, password: mq.password || undefined, listen_only: mq.listen,
+        channels: [...names.map((name) => ({ name, key_b64: 'AQ==' })), ...lib.filter((l) => mqLib[l.id]).map((l) => ({ lib_id: l.id, name: l.name.slice(0, 11) }))] }
+    }
+    if (await attempt(() => api('/api/radios', 'POST', { protocol, conn, label: label || undefined, options }))) { say('Radio added.'); host = ''; port = ''; bleAddr = ''; label = ''; advanced = false }
+    busy = false
+  }
+  // hardware found on the server: serial ports, USB transceivers, Bluetooth radios in range
+  let ports = $state<any[]>([]), sticks = $state<any>(null), blue = $state<any>(null), found = $state<any[] | null>(null), scanning = $state(false), number = $state('')
+  async function hardware() {
+    if (!admin) return
+    ports = (await attempt(() => api('/api/ports'))) || []
+    sticks = await attempt(() => api('/api/sticks'))
+    blue = await attempt(() => api('/api/bluetooth/status'))
+  }
+  $effect(() => { void app.radios.length; hardware() })
+  async function scan() {
+    scanning = true; found = null
+    found = ((await attempt(() => api('/api/bluetooth?seconds=6'))) || { devices: [] }).devices
+    scanning = false
+  }
+  const pair = (address: string, num?: string) => attempt(() => api('/api/bluetooth/pair', 'POST', num ? { address, number: num } : { address }))
+  const answer = (body: object) => attempt(async () => { await api('/api/bluetooth/pair/answer', 'POST', body); number = '' })
+  $effect(() => { if (app.pairing?.state === 'done') { hardware(); if (found) scan() } })
+  async function addBle(d: any) { await attempt(() => api('/api/radios', 'POST', { protocol: d.protocol, conn: 'ble:' + d.address, label: d.name })) }
+  async function stick(serial: string, proto: string) {
+    if (!confirm(`Switch this transceiver to ${proto}? It runs one protocol at a time, so its current radio will be disconnected.`)) return
+    busy = true
+    await attempt(() => api('/api/sticks/' + serial, 'POST', { protocol: proto }))
+    busy = false
+    hardware()
+  }
+  const words: Record<string, string> = { connected: 'Connected', connecting: 'Connecting…', disconnected: 'Disconnected', error: 'Error' }
+  async function remove(r: any) {
+    if (confirm(`Remove ${r.label} and all data stored for it (nodes, messages, positions)? The radio itself is not changed.`))
+      await attempt(() => api('/api/radios/' + r.id, 'DELETE'))
+  }
+</script>
+
+<div class="page">
+  <h2>Radios</h2>
+  {#each app.radios as r (r.id)}
+    <div class="card radio" style="border-left: 6px solid {radioColor(r.id)}">
+      <div class="row">
+        <strong class="grow">{r.label} <span class="soft small">· {r.about?.title || r.protocol} · {r.id}</span></strong>
+        <span class="chip" style="background:{r.status?.state === 'connected' ? 'var(--ok)' : r.status?.state === 'error' ? 'var(--bad)' : '#6b7785'}">{words[r.status?.state] || '?'}</span>
+      </div>
+      {#if r.status?.error}<div class="bad small">{r.status.error}</div>{/if}
+      <div class="small soft">
+        {#if r.status?.me?.name}This radio is “{r.status.me.name}”. {/if}
+        {(app.nodes[r.id] || []).length} nodes known{#if r.status?.connected_at}, connected {ago(r.status.connected_at)}{/if}{#if r.restarts}, driver restarted {r.restarts} time{r.restarts > 1 ? 's' : ''}{/if}.
+      </div>
+      {#if r.channels.length}
+        <div class="small chans">
+          {#each r.channels as c}<span class="chan" title={c.private ? 'Private channel' : 'Open channel: anyone can read it'}>{c.private ? '🔒' : '🌐'} {c.name || c.title || 'Channel ' + c.index}</span>{/each}
+        </div>
+      {/if}
+      {#if app.me.role !== 'viewer'}
+        <div class="row" style="margin-top:0.6em">
+          {#if r.status?.state === 'disconnected'}
+            <button onclick={() => attempt(() => api(`/api/radios/${r.id}/connect`, 'POST'))}>Connect</button>
+          {:else}
+            <button onclick={() => attempt(() => api(`/api/radios/${r.id}/disconnect`, 'POST'))}>Disconnect</button>
+          {/if}
+          {#if admin}<button onclick={() => (app.manage = r.id)}>Channels, settings, backups…</button><button class="danger" onclick={() => remove(r)}>Remove…</button>{/if}
+        </div>
+      {/if}
+    </div>
+  {:else}
+    <p class="soft">No radios added yet.</p>
+  {/each}
+
+  {#if admin}
+    <form class="card" onsubmit={add}>
+      <h3>Add radio</h3>
+      <span class="lbl">1. Type</span>
+      <div class="choices">
+        {#each kinds as [id, title]}<button type="button" class="choice" class:on={protocol === id} onclick={() => (protocol = id)} aria-pressed={protocol === id}><span aria-hidden="true">{ICON[id] || '📻'}</span> {title}</button>{/each}
+      </div>
+      <p class="small soft">{ABOUT[protocol] || ''}</p>
+      {#if needs}
+        <div class="partbox"><strong>{needs.name} is not switched on yet.</strong>
+          <p class="small">Only the kinds of radio you use are switched on, so the others cost no memory or processor time. Switching one on takes effect at once.{#if needs.note} {needs.note}{/if}</p>
+          {#if needs.accept}<p class="small">{needs.accept}</p>{/if}
+          {#if admin}<button type="button" class="primary" disabled={!!switching} onclick={() => switchOn(needs)}>{needs.accept ? 'Accept and switch on ' + needs.name : 'Switch on ' + needs.name}</button>
+          {:else}<p class="small soft">An administrator can switch it on.</p>{/if}</div>
+      {/if}
+
+      {#if protocol === 'meshtastic' || protocol === 'meshcore'}
+        <span class="lbl">2. Connection</span>
+        <div class="choices">
+          <button type="button" class="choice" class:on={via === 'serial'} onclick={() => (via = 'serial')}>🔌 USB</button>
+          <button type="button" class="choice" class:on={via === 'tcp'} onclick={() => (via = 'tcp')}>🌐 Network</button>
+          <button type="button" class="choice" class:on={via === 'ble'} onclick={() => { via = 'ble'; if (!found) scan() }}>🔷 Bluetooth</button>
+        </div>
+        {#if via === 'serial'}
+          <div class="row"><select bind:value={port} aria-label="USB device"><option value="">{ports.length ? 'Select a device…' : 'No USB radios found on the server'}</option>{#each ports as p}<option value={p.device}>{p.name}</option>{/each}</select>
+            <button type="button" onclick={hardware}>Refresh</button></div>
+          <p class="small soft">Devices plugged into the server. A port can be used by one program at a time.</p>
+        {:else if via === 'tcp'}
+          <div class="row"><div class="grow"><label for="ah">Address</label><input id="ah" bind:value={host} placeholder="192.168.1.50 or radio.local" /></div>
+            <div style="width:8em"><label for="ap">Port</label><input id="ap" bind:value={tcpPort} inputmode="numeric" placeholder={String(DEFAULT_PORT[protocol])} /></div></div>
+        {:else}
+          <div class="row"><select bind:value={bleAddr} aria-label="Bluetooth radio"><option value="">{scanning ? 'Scanning…' : found?.length ? 'Select a radio…' : 'No radios found'}</option>
+            {#each (found || []).filter((d) => d.protocol === protocol) as d}<option value={d.address}>{d.name || d.address} ({d.rssi} dBm{d.paired ? ', paired' : ', not paired'})</option>{/each}</select>
+            <button type="button" onclick={scan} disabled={scanning}>{scanning ? 'Scanning…' : 'Scan'}</button></div>
+          <p class="small soft">A radio must be paired before it can be added. Pair it under Bluetooth below.</p>
+        {/if}
+      {:else if protocol === 'lora-sdr'}
+        <span class="lbl">2. Where the decoder's frames come from</span>
+        <div class="choices"><button type="button" class="choice" class:on={sdrKind === 'udp'} onclick={() => (sdrKind = 'udp')}>Sent to this server (UDP)</button><button type="button" class="choice" class:on={sdrKind === 'tcp'} onclick={() => (sdrKind = 'tcp')}>Read from a TCP port</button><button type="button" class="choice" class:on={sdrKind === 'zmq'} onclick={() => (sdrKind = 'zmq')}>ZeroMQ publisher</button></div>
+        <div class="row">{#if sdrKind !== 'udp'}<div class="grow"><label for="sh">Address of the decoder</label><input id="sh" bind:value={host} placeholder="127.0.0.1" /></div>{/if}
+          <div style="width:10em"><label for="sp">Port</label><input id="sp" bind:value={tcpPort} inputmode="numeric" placeholder="20000" /></div></div>
+        <p class="small soft">MeshFu does not run the SDR itself. A LoRa decoder (for example the gr-lora_sdr flowgraphs of the Meshtastic_SDR project) tuned to your region and preset puts out each frame it hears; MeshFu reads and decrypts them. A frame is the raw bytes, the same as hexadecimal text, or JSON with "payload", "rssi" and "snr". Nothing is transmitted.</p>
+        <span class="lbl">3. Channels to decrypt</span>
+        <div class="choices">{#each PRESETS as n}<label class="tick"><input type="checkbox" bind:checked={mqChan[n]} /> {n}</label>{/each}</div>
+        <label for="sx">Other open channels (names, separated by commas)</label><input id="sx" bind:value={mq.other} placeholder="none" />
+        {#if lib.length}<span class="lbl">Private channels from the key library</span><div class="choices">{#each lib as l}<label class="tick"><input type="checkbox" bind:checked={mqLib[l.id]} /> <span translate="no">{l.name}</span></label>{/each}</div>{/if}
+        <p class="small soft">Packets on channels whose key is not given here are still counted and listed, as encrypted.</p>
+      {:else if protocol === 'aprs'}
+        <span class="lbl">2. Source</span>
+        <div class="choices"><button type="button" class="choice" class:on={gw.kind === 'is'} onclick={() => { gw.kind = 'is'; host = ''; tcpPort = '' }}>🌐 APRS internet service</button><button type="button" class="choice" class:on={gw.kind === 'kiss'} onclick={() => { gw.kind = 'kiss'; host = '127.0.0.1'; tcpPort = '' }}>📻 Radio modem (KISS over TCP)</button></div>
+        <div class="row"><div class="grow"><label for="gh">Address</label><input id="gh" bind:value={host} placeholder={gw.kind === 'is' ? 'rotate.aprs2.net' : '127.0.0.1'} /></div>
+          <div style="width:8em"><label for="gp">Port</label><input id="gp" bind:value={tcpPort} inputmode="numeric" placeholder={gw.kind === 'is' ? '14580' : '8001'} /></div></div>
+        {#if gw.kind === 'is'}
+          <label for="gf">What to receive (the server's filter)</label><input id="gf" bind:value={gw.filter} placeholder="r/LATITUDE/LONGITUDE/KILOMETERS, or p/CALLSIGN-PREFIX" translate="no" />
+          <p class="small soft">The internet service sends only what a filter asks for. <code>r/46.5/7.9/100</code> is everything within 100 km of that point; <code>p/HB9</code> is stations whose call sign starts with HB9. The filter is sent to the APRS server, so an area filter tells that server which area you are interested in. Without a filter only messages addressed to your call sign arrive.</p>
+        {:else}<p class="small soft">Direwolf and most hardware modems offer KISS over TCP on port 8001. MeshFu shows everything the radio hears.</p>{/if}
+        <span class="lbl">3. Sending as a licensed amateur (optional)</span>
+        <div class="row"><div class="grow"><label for="gc">Your call sign</label><input id="gc" bind:value={gw.call} placeholder="Leave empty to listen only" translate="no" /></div>
+          {#if gw.kind === 'is'}<div style="width:10em"><label for="gs">APRS-IS passcode</label><input id="gs" bind:value={gw.passcode} inputmode="numeric" placeholder="none" /></div>{/if}</div>
+        <label class="tick"><input type="checkbox" bind:checked={gw.licensed} disabled={!gw.call.trim()} /> I hold an amateur radio license that covers this call sign and this use</label>
+        <label class="tick"><input type="checkbox" bind:checked={gw.transmit} disabled={!gw.call.trim() || !gw.licensed} /> Allow sending messages from this call sign</label>
+        <p class="small soft">Transmitting on APRS needs an amateur radio license. A call sign by itself switches nothing on: without your statement that you hold a license and the sending box, nothing is ever transmitted. With it on, MeshFu sends only messages you write to one station and the acknowledgements APRS expects: no beacons and no position.</p>
+        {#if gw.kind === 'kiss'}
+          <span class="lbl">4. Sending on GMRS (optional, a separate step)</span>
+          <p class="small soft">For a modem whose radio is on GMRS channels. This is not the amateur step above and cannot be on together with it. It is not offered for the APRS internet service, which is an amateur radio network.</p>
+          <div class="row"><div class="grow"><label for="gg">Your GMRS call sign</label><input id="gg" bind:value={gw.gcall} placeholder="WRXX123" translate="no" /></div>
+            <div style="width:12em"><label for="gn">Station name (up to 6)</label><input id="gn" bind:value={gw.gstation} maxlength="6" placeholder="BASE1" translate="no" /></div></div>
+          <label class="tick"><input type="checkbox" bind:checked={gw.glicensed} disabled={!gw.gcall.trim()} /> I hold a GMRS license with this call sign, and this modem's radio is set to GMRS channels</label>
+          <label class="tick"><input type="checkbox" bind:checked={gw.gtransmit} disabled={!gw.gcall.trim() || !gw.glicensed || !gw.gstation.trim() || (gw.transmit && gw.licensed)} /> Allow sending on GMRS</label>
+          <p class="small soft">A GMRS call sign is too long for the address of a packet, so the station name stands there and every text ends with "de" and your call sign. On GMRS MeshFu keeps texts to 40 characters, sends at most one every 30 seconds, and never answers automatically. The FCC's GMRS rules also limit which radios, channels and power may carry data (47 CFR Part 95, Subpart E): MeshFu cannot see or set those, so keeping to them is yours.</p>
+        {/if}
+      {:else if protocol === 'sms'}
+        <span class="lbl">2. Modem</span>
+        <label for="gm">Modem number (empty for the first modem found)</label><input id="gm" bind:value={gw.modem} inputmode="numeric" placeholder="first modem" style="max-width:10em" />
+        <label for="ga">Allowed phone numbers (optional, separated by commas)</label><input id="ga" bind:value={gw.allow} placeholder="+15550123, +15550456" translate="no" />
+        <label class="tick"><input type="checkbox" bind:checked={gw.del} /> Delete texts from the modem once they have been read</label>
+        <label class="tick"><input type="checkbox" bind:checked={gw.group} disabled={!gw.allow.trim()} /> Make the allowed numbers one group channel (ten numbers at most)</label>
+        <p class="small soft">On the group channel, what any allowed number texts is shown together, and what is sent goes to each number as its own text. A bridge between that channel and a private mesh channel carries the mesh to those phones and back.</p>
+        <p class="small soft">Uses ModemManager on the server. With allowed numbers set, texts from anyone else are logged but not shown, and nothing can be sent to anyone else. Each text costs what the SIM's plan charges.</p>
+      {:else if protocol === 'iridium'}
+        <span class="lbl">2. Modem</span>
+        <div class="row"><select bind:value={port} aria-label="USB device"><option value="">{ports.length ? 'Select a device…' : 'No USB devices found on the server'}</option>{#each ports as p}<option value={p.device}>{p.name}</option>{/each}</select>
+          <button type="button" onclick={hardware}>Refresh</button></div>
+        <label for="gk">Check the satellite mailbox by itself</label>
+        <select id="gk" bind:value={gw.checkMin} style="width:auto"><option value="0">Never: only when I press the button, or when the network rings</option><option value="60">Every hour</option><option value="360">Every 6 hours</option><option value="1440">Once a day</option></select>
+        <p class="small soft"><strong>Every exchange with the satellite uses one credit of the account</strong>, whether it sends, receives or finds the mailbox empty. A session that finds no satellite costs nothing. Texts are up to 120 plain characters and go to the service's gateway, which passes them on as the account is set up.</p>
+      {:else if protocol === 'meshcom'}
+        <span class="lbl">2. Source</span>
+        <label for="ap">UDP port to listen on</label><input id="ap" bind:value={tcpPort} inputmode="numeric" placeholder="1799" style="max-width:10em" />
+        <p class="small soft">On the MeshCom node, turn on its UDP output and point it at this server: <code>--extudp on</code> and <code>--extudpip</code> followed by this server's address. MeshFu only listens. Transmitting on MeshCom needs an amateur radio license and call sign, and is not available here.</p>
+      {:else if protocol === 'adsb' || protocol === 'ais'}
+        <span class="lbl">2. Source</span>
+        <select bind:value={feed} aria-label="Source">{#each FEEDS[protocol] as [id, title]}<option value={id}>{title}</option>{/each}</select>
+        {#if feed === 'url'}<label for="fu">Address</label><input id="fu" bind:value={feedUrl} placeholder={protocol === 'adsb' ? 'http://192.168.1.60:8080/data/aircraft.json' : 'http://192.168.1.60:8100/api/ships.json'} />
+        {:else if feed === 'sbs' || feed === 'tcp'}
+          <div class="row"><div class="grow"><label for="ah">Address</label><input id="ah" bind:value={host} placeholder="192.168.1.60" /></div>
+            <div style="width:8em"><label for="ap">Port</label><input id="ap" bind:value={tcpPort} inputmode="numeric" placeholder={feed === 'sbs' ? '30003' : '10110'} /></div></div>
+        {:else if feed === 'udp'}<label for="ap">Port to listen on</label><input id="ap" bind:value={tcpPort} inputmode="numeric" placeholder="10110" style="max-width:10em" />{/if}
+        <p class="small soft">MeshFu reads what the decoder already produces; the receiver (an RTL-SDR, for example) belongs to the decoder. {protocol === 'adsb' ? 'Aircraft' : 'Ships'} appear on the map as their own radio, which can be hidden like any other. Sightings older than a day are removed.</p>
+      {:else if protocol === 'reticulum'}
+        <span class="lbl">2. Connection</span>
+        <div class="row"><div class="grow"><label for="ah">Address of the Reticulum node</label><input id="ah" bind:value={host} placeholder="127.0.0.1" /></div>
+          <div style="width:8em"><label for="ap">Port</label><input id="ap" bind:value={tcpPort} inputmode="numeric" placeholder="4242" /></div></div>
+      {:else if protocol === 'meshtastic-mqtt'}
+        <span class="lbl">2. Broker</span>
+        <div class="choices">{#each Object.entries(BROKERS) as [id, b]}<button type="button" class="choice" class:on={broker === id} onclick={() => pickBroker(id)}>{b.name}</button>{/each}</div>
+        <div class="row"><div class="grow"><label for="mh">Address</label><input id="mh" bind:value={mq.host} readonly={broker !== 'custom'} placeholder="broker.example.org" /></div>
+          <div style="width:8em"><label for="mo">Port</label><input id="mo" bind:value={mq.port} inputmode="numeric" placeholder={mq.tls ? '8883' : '1883'} /></div></div>
+        <label class="row check"><input type="checkbox" bind:checked={mq.tls} /> Encrypted connection (TLS)</label>
+        <div class="row"><div class="grow"><label for="mu">Username</label><input id="mu" bind:value={mq.user} autocomplete="off" /></div>
+          <div class="grow"><label for="mp">Password</label><input id="mp" type="password" bind:value={mq.password} autocomplete="new-password" /></div></div>
+        {#if broker === 'public'}<p class="small soft">The public server's well-known sign-in is filled in. It restricts what can be published, and anyone can read what is sent there.</p>{/if}
+        <span class="lbl">3. Topic</span>
+        <div class="row"><div class="grow"><label for="mg">Region</label><select id="mg" bind:value={mq.region}>{#each REGIONS as r}<option value={r}>{r}</option>{/each}</select></div>
+          <div class="grow"><label for="ms">Sub-topic (optional, for example a state or city code)</label><input id="ms" bind:value={mq.sub} placeholder="none" /></div></div>
+        <p class="small soft">Reads <code>msh/{mq.region}{mq.sub.trim() ? '/' + mq.sub.trim() : ''}/…</code></p>
+        <span class="lbl">4. Channels</span>
+        <div class="choices">{#each PRESETS as n}<label class="tick"><input type="checkbox" bind:checked={mqChan[n]} /> {n}</label>{/each}</div>
+        <label for="mx">Other open channels (names, separated by commas)</label><input id="mx" bind:value={mq.other} placeholder="none" />
+        {#if lib.length}<span class="lbl">Private channels from the key library</span><div class="choices">{#each lib as l}<label class="tick"><input type="checkbox" bind:checked={mqLib[l.id]} /> 🔒 {l.name}</label>{/each}</div>{/if}
+        <span class="lbl">5. Sending</span>
+        <label class="row check"><input type="checkbox" bind:checked={mq.listen} /> Receive only (never publish to the broker)</label>
+        <p class="small soft">Messages read this way arrived over the internet or a local broker, not over the air. They are labeled MQTT everywhere.</p>
+      {/if}
+
+      <label for="l">Display name (optional)</label>
+      <input id="l" bind:value={label} maxlength="40" />
+      {#if protocol !== 'demo'}
+        <details class="small" bind:open={advanced}><summary>Advanced: edit the connection string</summary>
+          <input bind:value={conn} aria-label="Connection string" placeholder="serial:/dev/ttyUSB0, tcp:HOST:PORT, ble:ADDRESS, mqtt:HOST, rns:HOST:PORT" /></details>
+      {/if}
+      <p class="row"><button class="primary" disabled={busy || !conn || !!needs}>Add radio</button>{#if conn && !advanced}<code class="small soft ellipsis">{conn}</code>{/if}</p>
+    </form>
+
+    {#if sticks?.enabled}
+      <div class="card">
+        <h3>USB transceivers</h3>
+        <p class="small soft">A bare USB LoRa transceiver runs whichever protocol is selected here, one at a time.</p>
+        {#each sticks.sticks as s (s.serial)}
+          <div class="row" style="flex-wrap:wrap"><strong>{s.product || 'Transceiver'}</strong><span class="small soft">{s.serial}{s.protocol ? ' · currently ' + s.protocol : ' · not configured'}</span><span class="grow"></span>
+            {#each sticks.protocols as p}<button disabled={busy || s.protocol === p} onclick={() => stick(s.serial, p)}>{s.protocol === p ? '✓ ' : ''}{app.config.protocols[p] || p}</button>{/each}</div>
+        {:else}<p class="small soft">None connected.</p>{/each}
+      </div>
+    {/if}
+
+    <div class="card">
+      <h3>Bluetooth</h3>
+      {#if !blue?.available}
+        <p class="small soft">{blue?.why || 'Bluetooth is not available on this server.'}</p>
+      {:else}
+        <p class="small soft">The server's own Bluetooth adapter connects to the radios, so they must be within range of the server. Disconnect the phone app from a radio first.</p>
+        <div class="row"><button onclick={scan} disabled={scanning}>{scanning ? 'Scanning…' : 'Scan for nearby radios'}</button>
+          {#if !blue.powered}<button onclick={async () => { await attempt(() => api('/api/bluetooth/power', 'POST', { on: true })); hardware() }}>Turn on adapter</button>{/if}</div>
+        {#if found}
+          {#each found as d (d.address)}
+            <div class="row small" style="flex-wrap:wrap; margin-top:0.4em"><strong>{d.name || d.address}</strong><span class="soft">{app.config.protocols[d.protocol] || d.protocol} · {d.rssi} dBm{d.paired ? ' · paired' : ''}{d.used_by ? ' · added as ' + d.used_by : ''}</span><span class="grow"></span>
+              {#if !d.used_by}
+                {#if !d.paired}<button onclick={() => pair(d.address)}>Pair (enter PIN)</button><button onclick={() => pair(d.address, '123456')}>Pair with PIN 123456</button>{/if}
+                <button class="primary" onclick={() => addBle(d)}>Add</button>
+              {/if}</div>
+          {:else}<p class="small soft">No mesh radios found in range.</p>{/each}
+        {/if}
+        {#if app.pairing && app.pairing.state && !['done', 'failed', 'idle'].includes(app.pairing.state)}
+          <div class="card small" style="margin-top:0.5em">
+            Pairing {app.pairing.name || app.pairing.address}:
+            {#if app.pairing.state === 'number'}the radio is showing a PIN. <input bind:value={number} inputmode="numeric" placeholder="PIN shown on the radio" style="width:10em" /> <button onclick={() => answer({ number })}>Send</button>
+            {:else if app.pairing.state === 'confirm'}does the radio show <strong>{app.pairing.number}</strong>? <button onclick={() => answer({ confirm: true })}>Yes</button> <button onclick={() => answer({ confirm: false })}>No</button>
+            {:else if app.pairing.state === 'show'}enter <strong>{app.pairing.number}</strong> on the radio.
+            {:else}{app.pairing.state}…{/if}
+            <button onclick={() => attempt(() => api('/api/bluetooth/pair', 'DELETE'))}>Cancel</button>
+          </div>
+        {:else if app.pairing?.state === 'failed'}<p class="small bad">Pairing failed: {app.pairing.error}</p>{/if}
+        {#each (blue.devices || []).filter((d: any) => d.paired && !d.used_by) as d (d.address)}
+          <div class="row small" style="margin-top:0.3em"><span class="grow">{d.name || d.address} · paired with the server, not added as a radio</span><button onclick={async () => { await attempt(() => api('/api/bluetooth/devices/' + d.address, 'DELETE')); hardware() }}>Unpair</button></div>
+        {/each}
+      {/if}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .partbox { border: 1px solid var(--warn, #d9822b); border-radius: 8px; padding: 0.6em 0.8em; margin: 0.4em 0; display: flex; flex-direction: column; gap: 0.3em; align-items: flex-start; }
+  .lbl { display: block; font-weight: 600; margin: 0.9em 0 0.3em; }
+  .choices { display: flex; flex-wrap: wrap; gap: 0.4em; }
+  .choice { display: flex; gap: 0.4em; align-items: center; } .choice.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); font-weight: 600; }
+  .tick { display: inline-flex; gap: 0.3em; align-items: center; margin: 0 0.6em 0 0; color: var(--ink); } .tick input, .check input { width: auto; } .check { color: var(--ink); }
+  details summary { cursor: pointer; margin: 0.6em 0 0.3em; }
+  .page { flex: 1; overflow-y: auto; padding: 1em; display: flex; flex-direction: column; gap: 0.8em; max-width: 46em; }
+  .chans { margin-top: 0.4em; display: flex; flex-wrap: wrap; gap: 0.4em; }
+  .chan { border: 1px solid var(--line); border-radius: 999px; padding: 0.05em 0.6em; }
+</style>

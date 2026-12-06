@@ -1,0 +1,81 @@
+"""Writes the website's licenses page (site/licenses.html) from the same lists the app's About section shows.
+Run it where everything MeshFu ships is installed (inside the container image), so the page lists what a release holds:
+    python tools/site_licenses.py > site/licenses.html"""
+import html, sys
+
+from meshfu import licenses
+
+e = html.escape
+s = licenses.summary()
+
+
+def table(rows):
+    body = "".join("<tr><td>%s</td><td>%s</td><td>%s</td></tr>" % (('<a href="%s">%s</a>' % (e(r["home"]), e(r["name"]))) if r.get("home", "").startswith("http") else e(r["name"]), e(r["version"]), e(r["license"])) for r in rows)
+    return '<div class="scroll"><table><thead><tr><th>Package</th><th>Version</th><th>License</th></tr></thead><tbody>%s</tbody></table></div>' % body
+
+
+def credits(rows, credit=True):
+    return "".join('<p><strong>%s.</strong> %s <span style="color:var(--soft)">%s.%s</span> <a href="%s">Source</a></p>' % (e(c["name"]), e(c["what"]), e(c["terms"]), (" Credit: " + e(c["credit"]) + ".") if credit and c.get("credit") else "", e(c["home"])) for c in rows)
+
+
+sys.stdout.write("""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshFu licenses and notices</title>
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="mast"><div class="wrap"><div class="bar">
+  <a class="brand" href="index.html"><img src="img/logo.svg" alt="">MeshFu</a>
+  <nav aria-label="Sections"><a href="index.html">Home</a><a href="#conditions">Conditions</a><a href="#server">Server</a><a href="#page">Page</a><a href="#data">Data</a><a href="#fetched">Fetched software</a></nav>
+</div></div></header>
+<main>
+<section><div class="wrap">
+  <div class="kicker">Licenses and notices</div>
+  <h2>What MeshFu is made of, and under which terms</h2>
+  <div class="plain">
+    <p>MeshFu is free software under the <a href="https://www.gnu.org/licenses/gpl-3.0.html">GNU General Public License, version 3</a> (GPL-3.0-only). You may use it, study it, change it and pass it on under those terms. It comes with no warranty, to the extent the law allows.</p>
+    <p>Anyone who receives a copy of MeshFu, as source or as a container image, is entitled to the source code of that copy. The source is at <a href="https://github.com/arugulax/meshfu">github.com/arugulax/meshfu</a>, with a tag for each release.</p>
+    <p>This page lists every software package a full install of MeshFu contains, with its version and license. Inside the app the same list is under Settings, About, where one file holding every license text can be downloaded. That file travels with every copy.</p>
+  </div>
+</div></section>
+<section id="conditions"><div class="wrap">
+  <div class="kicker">Read this first</div>
+  <h2>Conditions of use that come with a part</h2>
+  <div class="plain">%s</div>
+</div></section>
+<section id="server"><div class="wrap">
+  <div class="kicker">%d packages</div>
+  <h2>In the server</h2>
+  <p class="lede">Python packages in MeshFu as it ships. The app's About screen lists what a given install holds.</p>
+  %s
+</div></section>
+<section id="page"><div class="wrap">
+  <div class="kicker">%d packages</div>
+  <h2>In the page</h2>
+  <p class="lede">JavaScript packages built into the page your browser loads.</p>
+  %s
+</div></section>
+<section id="data"><div class="wrap">
+  <div class="kicker">Credits</div>
+  <h2>Data and acknowledgements</h2>
+  <div class="plain">%s</div>
+</div></section>
+<section id="fetched"><div class="wrap">
+  <div class="kicker">Not part of MeshFu</div>
+  <h2>Software MeshFu fetches at your request</h2>
+  <p class="lede">None of these is part of MeshFu or shipped with it. Each is downloaded from its makers when you ask for it, under its own terms.</p>
+  <div class="plain">%s</div>
+</div></section>
+</main>
+<footer><div class="wrap">
+  <p><strong>MeshFu</strong> · free software under the GNU General Public License, version 3 · <a href="index.html">Home</a></p>
+  <p>Meshtastic® is a registered trademark of Meshtastic LLC. Other names belong to their owners. MeshFu is an independent project and is not affiliated with or endorsed by any of them.</p>
+</div></footer>
+</body>
+</html>
+""" % ("".join('<p><strong>%s</strong> (%s). %s %s <a href="%s">The license</a></p>' % (e(c["name"]), e(c["terms"]), e(c["applies"]), e(c["text"]), e(c["home"])) for c in s["conditions"]),
+       len(s["server"]), table(s["server"]), len(s["page"]), table(s["page"]), credits(s["credits"]), credits(s["fetched"], False)))

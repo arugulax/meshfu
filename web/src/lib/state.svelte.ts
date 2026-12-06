@@ -1,0 +1,354 @@
+// What the page knows, kept in one place. The server is the source of truth: after any gap everything is read again.
+import { api, live, type LiveEvent } from './api'
+import { loadLanguages, t as say_ } from './i18n.svelte'
+import { play } from './sounds'
+import { dateText, timeText, prefs } from './prefs.svelte'
+
+export type Conv = { radio: string; channel: number | null; peer: string | null }
+export type Radio = { id: string; protocol: string; label: string; color: string | null; enabled: number; status: any; about: any; channels: any[]; restarts: number }
+
+export const app = $state({
+  config: null as any,
+  me: null as any,
+  radios: [] as Radio[],
+  nodes: {} as Record<string, any[]>,
+  my: {} as Record<string, any>,
+  threads: [] as any[],
+  conv: null as Conv | null,
+  messages: [] as any[],
+  tab: 'map' as string,                      // a pane's name, or 'plugin:<id>'
+  plugins: [] as any[],
+  overlays: {} as Record<string, any>,       // shapes plugins asked to have drawn on the map, by plugin
+  spot: null as null | { lat: number; lon: number; name: string; n: number },   // a place to show on the map
+  weather: null as any,
+  tr: {} as Record<number, any>,             // translations of messages, by message id (kept for this visit)
+  stale: false,                              // the server now serves a newer page than the one that is open
+  drawings: { type: 'FeatureCollection', features: [], kinds: {} } as any,   // boundaries and marks people drew on the map
+  mecpFor: '' as string,                     // 'radio|channel': open the emergency report composer for this channel
+  placing: false,                            // the map is waiting for a click that sets the home base
+  navTarget: null as null | { lon: number; lat: number; name: string; from?: { lon: number; lat: number; name: string } },   // "Route to here": picked up by the planner
+  dark: { on: false, report: [] as string[], by: '', busy: false } as any,   // go dark: no radio, no outside request
+  chips: JSON.parse(localStorage.getItem('meshfu-chips') || '{}') as Record<string, { plugin: string; label: string; since?: number; until?: number; text?: string; ring?: boolean }>,
+  layers: [] as any[],                       // map layers on offer (base maps and overlays)
+  mapView: null as null | { bounds: number[]; zoom: number },   // what the main map shows now
+  prefs: null as any,                        // choices for the whole server (the color of our own nodes)
+  location: null as any,
+  showLocation: false,
+  alerts: (localStorage.getItem('meshfu-alerts') || 'private') as 'off' | 'private' | 'all',
+  packets: [] as any[],
+  tak: null as any,
+  boardTick: 0,                                   // goes up when a bulletin is posted or removed, on the page or over the mesh
+  gamesTick: 0,                               // goes up when a game changed
+  pairing: null as any,
+  scheduled: [] as any[],
+  waypoints: [] as any[],
+  incidents: [] as any[],
+  upkeep: { mecp: { buttons: true, ic: false, repeat_s: 60 }, blocked: [] as string[], protocols_on: [] as string[] } as any,     // the server-wide settings every page needs
+  macros: [] as string[],
+  myMacros: [] as string[],
+  settingsTab: 'general' as string,          // the section of Settings to open                  // this account's own quick responses
+  answers: [] as any[],
+  bridges: [] as any[],
+  people: [] as any[],
+  manage: null as string | null,
+  nodeBox: null as null | { radio: string; node: string },
+  online: false,
+  notice: '',
+  focus: null as null | { radio: string; node: string; n: number },
+})
+
+const PALETTE = ['#2f7ed8', '#d8732f', '#3aa35f', '#a04fd0', '#c9a227', '#1fa3a3']
+
+export function radioColor(id: string): string {
+  const i = app.radios.findIndex((r) => r.id === id)
+  return app.radios[i]?.color || PALETTE[(i < 0 ? 0 : i) % PALETTE.length]
+}
+
+/** The color a node is drawn in: its own if it was given one, the "our nodes" color if it is marked as ours, else its radio's. */
+export function nodeColor(n: { radio_id: string; color?: string | null; owned?: number | boolean }): string {
+  return n.color || (n.owned ? app.prefs?.mine_color : '') || radioColor(n.radio_id)
+}
+
+/** Tags people can put on a node besides "Team member" and "Personal node"; any other word can be added as a custom tag. */
+export const STANDARD_TAGS = ['Vehicle', 'Base station', 'Repeater', 'Mobile', 'Portable', 'Sensor', 'Medical', 'Visitor']
+/** A node's tags as a list (the server stores them as text). */
+export function tagsOf(n: any): string[] {
+  if (Array.isArray(n?.tags)) return n.tags
+  try { const t = JSON.parse(n?.tags || '[]'); return Array.isArray(t) ? t : [] } catch { return [] }
+}
+
+export function radioLabel(id: string): string {
+  return app.radios.find((r) => r.id === id)?.label || id
+}
+
+export function nodeName(radio: string, id: string | null | undefined, fallback = ''): string {
+  if (!id) return fallback || 'someone'
+  if (app.my[radio]?.id === id) return app.my[radio].name || 'this radio'
+  const n = (app.nodes[radio] || []).find((x) => x.node_id === id)
+  return n?.nickname || n?.long_name || n?.short_name || fallback || (id.length > 14 ? id.slice(0, 12) + '…' : id)
+}
+
+export function channelTitle(radio: string, index: number | null): string {
+  const c = app.radios.find((r) => r.id === radio)?.channels.find((x) => x.index === index)
+  return c?.name || c?.title || 'Channel ' + index
+}
+
+export function convTitle(c: Conv): string {
+  return c.peer ? nodeName(c.radio, c.peer) : channelTitle(c.radio, c.channel)
+}
+
+export function sameConv(a: Conv | null, m: { radio_id: string; channel: number | null; peer: string | null }): boolean {
+  return !!a && a.radio === m.radio_id && (a.peer ? a.peer === m.peer : m.peer == null && a.channel === m.channel)
+}
+
+export function say(words: string) {
+  app.notice = words
+  if (words) setTimeout(() => { if (app.notice === words) app.notice = '' }, 6000)
+}
+
+export async function attempt<T>(job: () => Promise<T>): Promise<T | undefined> {
+  try { return await job() } catch (e) { say((e as Error).message); return undefined }
+}
+
+let threadsTimer: ReturnType<typeof setTimeout> | null = null
+let takTimer: ReturnType<typeof setTimeout> | null = null
+function threadsSoon() {
+  if (threadsTimer) return
+  threadsTimer = setTimeout(async () => { threadsTimer = null; app.threads = (await attempt(() => api('/api/threads'))) || app.threads }, 400)
+}
+
+function groupNodes(list: any[]): Record<string, any[]> {
+  const by: Record<string, any[]> = {}
+  for (const n of list) (by[n.radio_id] ||= []).push(n)
+  return by
+}
+
+export async function loadAll() {
+  api('/api/config').then((c) => { if (app.config?.build && c.build && c.build !== app.config.build) app.stale = true }).catch(() => {})
+  const [radios, nodes, threads] = await Promise.all([api('/api/radios'), api('/api/nodes'), api('/api/threads')])
+  app.radios = radios
+  app.nodes = groupNodes(nodes.nodes)
+  app.my = nodes.me
+  app.threads = threads
+  ;[app.answers, app.bridges, app.people, app.location, app.tak] = await Promise.all([api('/api/answers'), api('/api/bridges'), api('/api/people'), api('/api/location'), api('/api/tak')])
+  ;[app.scheduled, app.macros, app.waypoints] = await Promise.all([api('/api/scheduled'), api('/api/macros'), api('/api/waypoints')])
+  app.incidents = await api('/api/incidents')
+  api('/api/upkeep').then((v) => (app.upkeep = v)).catch(() => {})
+  app.plugins = await api('/api/plugins')
+  app.dark = await api('/api/dark')
+  app.myMacros = await api('/api/macros/mine')
+  app.drawings = await api('/api/drawings')
+  if (prefs.tz === 'location') api('/api/timezone').then((z) => { if (z.zone) prefs.tzLocation = z.zone }).catch(() => {})
+  app.prefs = await api('/api/prefs')
+  app.layers = (await api('/api/layers')).layers
+  if (app.conv) await openConv(app.conv)
+}
+
+export async function openConv(c: Conv) {
+  app.conv = c
+  const q = c.peer ? 'peer=' + encodeURIComponent(c.peer) : 'channel=' + c.channel
+  app.messages = (await attempt(() => api(`/api/radios/${c.radio}/messages?${q}`))) || []
+  await attempt(() => api(`/api/radios/${c.radio}/seen`, 'POST', c.peer ? { peer: c.peer } : { channel: c.channel }))
+  threadsSoon()
+}
+
+/** Others that want every live event as it comes (the plugin frames). */
+export const taps = new Set<(e: LiveEvent) => void>()
+
+function onEvent(e: LiveEvent) {
+  const rid = e.radio
+  for (const t of taps) { try { t(e) } catch { /* a listener's own trouble */ } }
+  if (e.kind === 'status' && rid) {
+    const r = app.radios.find((x) => x.id === rid)
+    if (r) { r.status = e.data; app.my[rid] = e.data.me }
+  } else if (e.kind === 'node' && rid) {
+    const list = (app.nodes[rid] ||= [])
+    const i = list.findIndex((n) => n.node_id === e.data.node_id)
+    // one of ours, a team member or a tracked node whose battery has just fallen to the alert level
+    const was = i >= 0 ? list[i].battery : null, now = e.data.battery
+    if (prefs.batteryLow > 0 && now != null && now <= prefs.batteryLow && (was == null || was > prefs.batteryLow) && (e.data.owned || e.data.team || prefs.tracked.includes(rid + '|' + e.data.node_id))) { play('battery_low'); say(`${nodeName(rid, e.data.node_id)}: battery at ${Math.round(now)}%.`) }
+    if (i >= 0) list[i] = e.data; else list.push(e.data)
+  } else if (e.kind === 'node_gone' && rid) {
+    app.nodes[rid] = (app.nodes[rid] || []).filter((n) => n.node_id !== e.data.node_id)
+  } else if (e.kind === 'layers') {
+    attempt(async () => { app.layers = (await api('/api/layers')).layers })
+  } else if (e.kind === 'prefs') {
+    app.prefs = e.data
+  } else if (e.kind === 'dark') {
+    app.dark = e.data
+    if (!e.data.busy) attempt(async () => { app.radios = await api('/api/radios') })
+  } else if (e.kind === 'board') {
+    app.boardTick++
+  } else if (e.kind === 'games') {
+    app.gamesTick++
+  } else if (e.kind === 'drawings') {
+    attempt(async () => { app.drawings = await api('/api/drawings') })
+  } else if (e.kind === 'plugins') {
+    attempt(async () => { app.plugins = await api('/api/plugins') })
+  } else if (e.kind === 'incidents') {
+    attempt(async () => { app.incidents = await api('/api/incidents') })
+  } else if (e.kind === 'incident') {
+    if (!e.data.mine && !e.data.drill) { if (e.data.severity <= 1) siren(e.data.severity); play(['mecp_mayday', 'mecp_urgent', 'mecp_safety', 'mecp_routine'][e.data.severity] || 'mecp_routine') }       // an emergency ignores the alert setting
+  } else if (e.kind === 'upkeep') {
+    app.upkeep = { ...app.upkeep, ...e.data, mecp: { ...app.upkeep.mecp, ...e.data.mecp } }
+    api('/api/config').then((c) => { if (app.config) app.config = { ...app.config, protocols: c.protocols } }).catch(() => {})
+  } else if (e.kind === 'alert') {
+    if (e.data.kind !== 'link') play('diag_error')        // a lost link was already sounded when it dropped
+    say(`${e.data.title}: ${e.data.text}`)
+  } else if (e.kind === 'waypoints') {
+    attempt(async () => { app.waypoints = await api('/api/waypoints') })
+  } else if (e.kind === 'scheduled') {
+    attempt(async () => { app.scheduled = await api('/api/scheduled') })
+  } else if (e.kind === 'macros') {
+    app.macros = e.data
+  } else if (e.kind === 'bluetooth') {
+    app.pairing = e.data
+  } else if (e.kind === 'tak') {
+    if (!takTimer) takTimer = setTimeout(async () => { takTimer = null; app.tak = (await attempt(() => api('/api/tak'))) || app.tak }, 800)
+  } else if (e.kind === 'location') {
+    app.location = e.data
+  } else if (e.kind === 'packet' && rid) {
+    app.packets.unshift(e.data)
+    if (app.packets.length > 600) app.packets.length = 500
+  } else if (e.kind === 'message') {
+    alertFor(e.data)
+    if (sameConv(app.conv, e.data)) {
+      const i = app.messages.findIndex((m) => m.id === e.data.id)
+      if (i >= 0) app.messages[i] = e.data
+      else {
+        app.messages.push(e.data)
+        if (e.data.direction === 'rx' && app.conv) api(`/api/radios/${app.conv.radio}/seen`, 'POST', app.conv.peer ? { peer: app.conv.peer } : { channel: app.conv.channel }).catch(() => {})
+      }
+    }
+    threadsSoon()
+  } else if (e.kind === 'seen' || e.kind === 'cleared') {
+    threadsSoon()
+    if (e.kind === 'cleared' && app.conv && app.conv.radio === rid) openConv(app.conv)
+  } else if (e.kind === 'tool' && rid) {
+    app.answers.unshift({ ...e.data, radio_id: rid })
+    say(nodeName(rid, e.data.node_id) + ': ' + (e.data.text || (e.data.ok ? 'responded' : 'no response')))
+  } else if (e.kind === 'answers') {
+    app.answers = []
+  } else if (e.kind === 'bridges' || e.kind === 'bridge') {
+    attempt(async () => { app.bridges = await api('/api/bridges') })
+  } else if (e.kind === 'people') {
+    attempt(async () => { app.people = await api('/api/people'); app.nodes = groupNodes((await api('/api/nodes')).nodes) })
+  } else if (e.kind === 'radios' || e.kind === 'channels') {
+    attempt(async () => {
+      const before = new Map(app.radios.map((r) => [r.id, r.status?.state]))
+      app.radios = await api('/api/radios')
+      for (const r of app.radios) if (before.get(r.id) === 'connected' && r.status?.state === 'error') { play('link_lost'); say(`${r.label || r.id}: the radio link was lost.`) }
+    })
+  }
+}
+
+let stop: (() => void) | null = null
+
+export async function start() {
+  app.config = await api('/api/config')
+  if (app.config.tiles?.startsWith('/')) app.config.tiles = location.origin + app.config.tiles      // the map library wants whole addresses
+  await loadLanguages()
+  try { app.me = await api('/api/me') } catch { app.me = null; return }
+  await loadAll()
+  stop?.()
+  stop = live(onEvent, () => attempt(loadAll), (up) => { app.online = up })
+}
+
+export async function signOut() {
+  await attempt(() => api('/api/logout', 'POST'))
+  stop?.(); stop = null
+  app.me = null
+}
+
+window.addEventListener('meshfu-signed-out', () => { if (app.me) { app.me = null; stop?.(); stop = null } })
+
+export function ago(t: number | null | undefined): string {
+  if (!t) return say_('never')
+  const s = Math.max(0, Date.now() / 1000 - t)
+  if (s < 90) return say_('just now')
+  if (s < 5400) return say_('{0} min ago', { 0: Math.round(s / 60) })
+  if (s < 129600) return say_('{0} h ago', { 0: Math.round(s / 3600) })
+  return say_('{0} d ago', { 0: Math.round(s / 86400) })
+}
+
+export function clock(t: number): string {
+  const d = new Date(t * 1000)
+  return (dateText(new Date()) === dateText(d) ? '' : dateText(d) + ' ') + timeText(d)
+}
+
+
+// ---- alerts: a sound and, where the browser allows it (https or the server itself), a notification
+let audio: AudioContext | null = null
+function beep() {
+  try {
+    audio ||= new AudioContext()
+    const o = audio.createOscillator(), g = audio.createGain()
+    o.frequency.value = 880; g.gain.value = 0.08
+    o.connect(g); g.connect(audio.destination)
+    o.start(); o.stop(audio.currentTime + 0.18)
+  } catch { /* no sound available */ }
+}
+
+const alerted = new Set<number>()
+function alertFor(m: any) {
+  if (m.direction !== 'rx' || app.alerts === 'off' || alerted.has(m.id)) return
+  alerted.add(m.id)
+  const priv = m.peer != null || !!app.radios.find((r) => r.id === m.radio_id)?.channels.find((c) => c.index === m.channel)?.private
+  if (app.alerts === 'private' && !priv) return
+  if (sameConv(app.conv, m) && app.tab === 'inbox' && document.visibilityState === 'visible') return
+  // a reply to something we sent, or our name in the text, counts as a mention
+  const mine = app.my[m.radio_id]?.name || '', words = String(m.text || '').toLowerCase()
+  const mention = (!!m.reply_to && app.messages.some((x) => x.packet_id === m.reply_to && x.direction === 'tx')) || (mine.length > 1 && words.includes('@' + mine.toLowerCase())) || (app.me.name.length > 1 && words.includes('@' + app.me.name.toLowerCase()))
+  if (m.peer == null && !mention && prefs.chatNotify === 'mentions') return
+  play(m.peer != null ? 'direct' : mention ? 'mention' : 'channel')
+  if ('Notification' in window && Notification.permission === 'granted') {
+    const title = nodeName(m.radio_id, m.from_id, m.from_name) + (m.peer ? '' : ' · ' + channelTitle(m.radio_id, m.channel))
+    new Notification(title, { body: m.text, tag: 'meshfu-' + m.id })
+  }
+}
+
+export function setAlerts(v: 'off' | 'private' | 'all') {
+  app.alerts = v
+  localStorage.setItem('meshfu-alerts', v)
+  if (v !== 'off') {
+    beep()
+    if ('Notification' in window && Notification.permission === 'default' && window.isSecureContext) Notification.requestPermission()
+  }
+}
+
+
+// An Incident Command station: a MAYDAY or URGENT nobody here has dealt with keeps sounding
+let standingAt = 0
+setInterval(() => {
+  const m = app.upkeep?.mecp
+  if (!m?.ic || Date.now() - standingAt < (m.repeat_s || 60) * 1000) return
+  const open = app.incidents.filter((i) => i.state === 'open' && !i.mine && !i.drill && i.severity <= 1 && !i.seen)
+  if (!open.length) return
+  standingAt = Date.now()
+  const worst = Math.min(...open.map((i) => i.severity))
+  siren(worst); play(worst === 0 ? 'mecp_mayday' : 'mecp_urgent')
+}, 5000)
+
+// MAYDAY and URGENT sound whatever the alert setting says; SAFETY and ROUTINE follow it
+function siren(severity: number) {
+  if (severity > 1 && app.alerts === 'off') return
+  try {
+    audio ||= new AudioContext()
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime
+    g.gain.value = severity <= 1 ? 0.25 : 0.08
+    o.connect(g); g.connect(audio.destination)
+    const n = severity === 0 ? 6 : severity === 1 ? 3 : 1
+    for (let i = 0; i < n; i++) { o.frequency.setValueAtTime(severity === 0 ? 660 : 880, t + i * 0.5); o.frequency.linearRampToValueAtTime(severity === 0 ? 1320 : 880, t + i * 0.5 + 0.4) }
+    o.start(); o.stop(t + n * 0.5)
+  } catch { /* no sound available */ }
+}
+
+
+/** A plugin's line on the top bar (see `meshfu.status` in docs/PLUGINS.md). It stays across views and reloads. */
+export function setChip(plugin: string, key: string, spec: any) {
+  const id = plugin + ':' + key.slice(0, 24)
+  if (!spec) delete app.chips[id]
+  else app.chips[id] = { plugin, label: String(spec.label || plugin).slice(0, 24), since: Number(spec.since) || undefined, until: Number(spec.until) || undefined, text: spec.text ? String(spec.text).slice(0, 24) : undefined, ring: !!spec.ring }
+  localStorage.setItem('meshfu-chips', JSON.stringify(app.chips))
+}
+export function chime() { for (let i = 0; i < 4; i++) setTimeout(beep, i * 400) }
