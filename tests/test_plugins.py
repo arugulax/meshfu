@@ -341,3 +341,12 @@ def test_irc_gateway_for_chat_apps(client):
     b.sendall(("JOIN %s\r\nPRIVMSG %s :should not go\r\n" % (room, room)).encode()); assert "read but not send" in read(b, "not send")
     a.close(); b.close()
     client.put("/api/irc", json={"on": False}, headers=H)
+
+
+def test_every_built_in_plugin_has_a_screen():
+    """A plugin that is part of MeshFu must have a screen in the page, or its tab shows a message that reloading cannot cure."""
+    import os, re
+    from meshfu.services.plugins import BUILT
+    page = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "src", "App.svelte")).read()
+    have = set(re.findall(r"t === 'plugin:([a-z-]+)'", page))
+    assert set(BUILT) - have == set()

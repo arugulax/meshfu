@@ -106,7 +106,7 @@
   {#if plugin?.source === 'built'}
     <div class="card" style="margin:1em;max-width:34em">
       <h3>{plugin.name}</h3>
-      <p>This page is older than the server and does not include this plugin yet. Reload the page to open it.</p>
+      <p>This plugin has no screen in the page you have open. If MeshFu was just updated, reload the page. If reloading changes nothing, the plugin works from another screen (the map, or a chat) and has nothing to show here.</p>
       <p class="row"><button class="primary" onclick={() => location.reload()}>Reload</button><button onclick={() => (app.tab = 'map')}>Back to the map</button></p>
     </div>
   {:else if failed}<div style="padding:1em"><p class="bad">{failed}</p><p><button onclick={() => (app.tab = 'map')}>Back to the map</button></p></div>
