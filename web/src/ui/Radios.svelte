@@ -23,7 +23,7 @@
     meshtastic: 'A Meshtastic node connected to this server by USB, network or Bluetooth.',
     meshcore: 'A MeshCore companion radio connected by USB, network or Bluetooth.',
     'meshtastic-mqtt': 'Meshtastic traffic from an MQTT broker. No radio needed.',
-    reticulum: 'A Reticulum node reached over the network: your own (rnsd, a radio head) or one on the internet. MeshFu joins the Reticulum network through it; LoRa is used only if that node has a LoRa radio. Direct conversations only.',
+    reticulum: 'Reticulum over LoRa only, for now: MeshFu reaches a Reticulum node of yours that has a LoRa radio (rnsd, a radio head) over the network. Direct conversations only. Full Reticulum support, including other kinds of links, is planned.',
     demo: 'A simulated radio with a few nodes, for trying things out.',
     'lora-sdr': 'Meshtastic heard with a software-defined radio and a LoRa decoder. Hears every packet in range on its frequency. Receive only.',
     meshcom: 'A MeshCom node that passes what it hears to this server over UDP. Receive only: nothing is transmitted, so no license is needed.',

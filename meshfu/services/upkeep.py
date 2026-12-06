@@ -41,7 +41,7 @@ ACCEPT = {"reticulum": "Reticulum and LXMF are not under the GPL. Their license 
                        "the ability to purposefully do harm to human beings.\u201d and \u201cThe Software shall not be used, directly or indirectly, in the creation of an artificial intelligence, machine "
                        "learning or language model training dataset, including but not limited to any use that contributes to the training or development of such a model or algorithm.\u201d "
                        "By switching Reticulum on you accept those conditions from its author for this install."}
-NOTES = {"aprs": "Receive only until a radio is given a call sign and its own sending step: amateur, or GMRS on a radio modem.", "meshcom": "Receive only.", "lora-sdr": "Receive only.",
+NOTES = {"reticulum": "LoRa only for now, through a Reticulum node that has a LoRa radio. Full Reticulum support is planned.", "aprs": "Receive only until a radio is given a call sign and its own sending step: amateur, or GMRS on a radio modem.", "meshcom": "Receive only.", "lora-sdr": "Receive only.",
          "adsb": "Receive only. Needs a decoder that is already running.", "ais": "Receive only. Needs a decoder that is already running.",
          "sms": "Each text costs what the SIM's plan charges.", "iridium": "Every exchange with the satellite uses a credit of the account."}
 FEEDS = ("adsb", "ais")                                  # these tidy themselves and are left alone here

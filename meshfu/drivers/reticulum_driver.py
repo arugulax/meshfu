@@ -59,7 +59,7 @@ class _Heard:
 
 
 class ReticulumDriver(Driver):
-    protocol, title, mark = "reticulum", "Reticulum (LXMF)", "RN"
+    protocol, title, mark = "reticulum", "Reticulum (LoRa only for now)", "RN"
     capabilities = ("direct", "acks", "advert", "files", "pages", "propagation")
     max_text = 2000
     actions = (("announce", "Announce this address"),)

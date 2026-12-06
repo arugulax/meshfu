@@ -8,7 +8,7 @@ can open. It works with no internet connection.
 
 ## What it does
 
-- **Radios:** Meshtastic, MeshCore, Reticulum, Meshtastic over MQTT, APRS, SMS through a cellular modem, Iridium short
+- **Radios:** Meshtastic, MeshCore, Reticulum (LoRa only for now; full support is planned), Meshtastic over MQTT, APRS, SMS through a cellular modem, Iridium short
   burst data, and receive-only feeds (MeshCom, LoRa by SDR, aircraft, ships). All are in the program; only Meshtastic
   is switched on to begin with, and an administrator switches on the others with one press each, so a kind you do
   not use costs nothing. Each radio runs in its own process.

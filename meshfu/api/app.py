@@ -43,7 +43,7 @@ from ..services.maps import Maps, MapsError, gpx, kml, tak_package
 
 COOKIE = "mm_session"
 API_LEVEL = 3
-PROTOCOLS = {"meshtastic": "Meshtastic", "meshcore": "MeshCore", "meshtastic-mqtt": "Meshtastic over MQTT", "reticulum": "Reticulum (LXMF)", "meshcom": "MeshCom (receive only)", "lora-sdr": "LoRa by SDR (receive only)", "aprs": "APRS", "sms": "SMS (cellular modem)", "iridium": "Iridium satellite", "adsb": "Aircraft (ADS-B)", "ais": "Ships (AIS)", "demo": "Demo"}
+PROTOCOLS = {"meshtastic": "Meshtastic", "meshcore": "MeshCore", "meshtastic-mqtt": "Meshtastic over MQTT", "reticulum": "Reticulum (LoRa only for now)", "meshcom": "MeshCom (receive only)", "lora-sdr": "LoRa by SDR (receive only)", "aprs": "APRS", "sms": "SMS (cellular modem)", "iridium": "Iridium satellite", "adsb": "Aircraft (ADS-B)", "ais": "Ships (AIS)", "demo": "Demo"}
 
 
 def create_app(cfg, host_options=None):
@@ -228,8 +228,8 @@ def create_app(cfg, host_options=None):
         """How a radio is reached, in words, so that "connected" is not taken for more than it means: {how, note}."""
         c = str(conn or "")
         if protocol == "reticulum":
-            return {"how": "network link to a Reticulum node", "note": "Connected means the network link to that Reticulum node is up. It is not a radio by itself: "
-                    "whether anything goes out by LoRa depends on the radios that node has, which cannot be seen from here."}
+            return {"how": "network link to a Reticulum node", "note": "Reticulum in MeshFu is for LoRa only for now: it reaches a Reticulum node that has a LoRa radio. Connected means "
+                    "the link to that node is up; whether the node's LoRa radio is working cannot be seen from here. Full Reticulum support is planned."}
         if protocol == "meshtastic-mqtt":
             return {"how": "MQTT broker", "note": "Connected means the broker answers. No radio is involved on this side."}
         if protocol == "aprs":
