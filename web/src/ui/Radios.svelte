@@ -23,7 +23,7 @@
     meshtastic: 'A Meshtastic node connected to this server by USB, network or Bluetooth.',
     meshcore: 'A MeshCore companion radio connected by USB, network or Bluetooth.',
     'meshtastic-mqtt': 'Meshtastic traffic from an MQTT broker. No radio needed.',
-    reticulum: 'A Reticulum node (rnsd or a radio head) reached over the network. Direct conversations only.',
+    reticulum: 'A Reticulum node reached over the network: your own (rnsd, a radio head) or one on the internet. MeshFu joins the Reticulum network through it; LoRa is used only if that node has a LoRa radio. Direct conversations only.',
     demo: 'A simulated radio with a few nodes, for trying things out.',
     'lora-sdr': 'Meshtastic heard with a software-defined radio and a LoRa decoder. Hears every packet in range on its frequency. Receive only.',
     meshcom: 'A MeshCom node that passes what it hears to this server over UDP. Receive only: nothing is transmitted, so no license is needed.',
@@ -139,7 +139,7 @@
     <div class="card radio" style="border-left: 6px solid {radioColor(r.id)}">
       <div class="row">
         <strong class="grow">{r.label} <span class="soft small">· {r.about?.title || r.protocol} · {r.id}</span></strong>
-        <span class="chip" style="background:{r.status?.state === 'connected' ? 'var(--ok)' : r.status?.state === 'error' ? 'var(--bad)' : '#6b7785'}">{words[r.status?.state] || '?'}</span>
+        <span class="chip" style="background:{r.status?.state === 'connected' ? 'var(--ok)' : r.status?.state === 'error' ? 'var(--bad)' : '#6b7785'}">{words[r.status?.state] || '?'}</span>{#if r.link?.how}<span class="small soft">by {r.link.how}</span>{/if}
       </div>
       {#if r.status?.error}<div class="bad small">{r.status.error}</div>{/if}
       <div class="small soft">

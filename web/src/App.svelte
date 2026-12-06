@@ -235,7 +235,7 @@
   @media (max-width: 560px) { .now { display: none; } }
   .ico { display: none; }
   .alerts { width: auto; background: transparent; color: var(--head-ink); border-color: transparent; }
-  .alerts option { color: #111; }
+  .alerts option { color: var(--ink); background: var(--panel); }      /* the opened list follows the theme: it was dark text on a dark list in dark themes */
   .banner { background: #7a4b00; color: #fff; padding: 0.5em 0.9em; display: flex; gap: 1em; align-items: center; }
   .alarm { background: #a11; font-weight: 600; }
   .body { flex: 1; min-height: 0; display: flex; position: relative; }

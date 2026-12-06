@@ -220,7 +220,30 @@ def create_app(cfg, host_options=None):
     def radio_view(r):
         p = host.get(r["id"])
         r = {k: v for k, v in r.items() if k != "options"}       # a driver's options can hold a password
-        return dict(r, status=p.status if p else None, about=p.about if p else {}, restarts=p.restarts if p else 0, channels=radios.channels(r["id"]))
+        heard = store._one("SELECT MAX(t) AS t FROM packets WHERE radio_id=? AND dir='rx'", (r["id"],))["t"]
+        return dict(r, status=p.status if p else None, about=p.about if p else {}, restarts=p.restarts if p else 0, channels=radios.channels(r["id"]),
+                    link=radio_link(r["protocol"], r["conn"]), last_heard=heard)
+
+    def radio_link(protocol, conn):
+        """How a radio is reached, in words, so that "connected" is not taken for more than it means: {how, note}."""
+        c = str(conn or "")
+        if protocol == "reticulum":
+            return {"how": "network link to a Reticulum node", "note": "Connected means the network link to that Reticulum node is up. It is not a radio by itself: "
+                    "whether anything goes out by LoRa depends on the radios that node has, which cannot be seen from here."}
+        if protocol == "meshtastic-mqtt":
+            return {"how": "MQTT broker", "note": "Connected means the broker answers. No radio is involved on this side."}
+        if protocol == "aprs":
+            return {"how": "APRS internet service" if c.startswith("aprs:is:") else "radio modem over the network", "note": "" if not c.startswith("aprs:is:") else "Connected means the internet service answers. No radio is involved on this side."}
+        if protocol in ("meshcom", "lora-sdr", "adsb", "ais"):
+            return {"how": "feed from a receiver or decoder", "note": "Connected means MeshFu is listening for the feed. It does not mean anything is arriving."}
+        if protocol == "sms":
+            return {"how": "cellular modem", "note": ""}
+        if protocol == "iridium":
+            return {"how": "satellite modem on a serial port", "note": ""}
+        if protocol == "demo":
+            return {"how": "pretend radio", "note": ""}
+        how = "Bluetooth" if c.startswith("ble:") else "network" if c.startswith("tcp:") else "USB"
+        return {"how": how, "note": "Connected over the network to the program that holds the radio. If that program has lost its radio, this can still say connected." if how == "network" else ""}
 
     # ---- signing in (NEW: accounts, levels, break glass)
     @app.get("/api/config")

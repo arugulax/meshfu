@@ -95,3 +95,13 @@ def test_a_radios_options_are_kept_sealed_and_never_shown(tmp_path):
         raw = c.app.state.store._one("SELECT options FROM radios")["options"]
         assert raw.startswith("enc:") and "s3cret" not in raw
         assert c.app.state.host.get("dm1").options == {"period": 0.05, "password": "s3cret"}
+
+
+def test_how_a_radio_is_reached_is_said(client):
+    client.post("/api/kinds/reticulum", json={"accept": True}, headers=H)
+    client.post("/api/radios", json={"protocol": "demo", "conn": "x"}, headers=H)
+    r = client.post("/api/radios", json={"protocol": "meshtastic", "conn": "tcp:127.0.0.1:1"}, headers=H).json()
+    rows = {x["protocol"]: x for x in client.get("/api/radios", headers=H).json()}
+    assert rows["meshtastic"]["link"]["how"] == "network" and "still say connected" in rows["meshtastic"]["link"]["note"]
+    assert rows["demo"]["link"]["how"] == "pretend radio" and "last_heard" in rows["demo"]
+    client.delete("/api/radios/%s" % r["id"], headers=H)

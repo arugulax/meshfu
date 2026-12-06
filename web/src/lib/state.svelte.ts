@@ -5,7 +5,7 @@ import { play } from './sounds'
 import { dateText, timeText, prefs } from './prefs.svelte'
 
 export type Conv = { radio: string; channel: number | null; peer: string | null }
-export type Radio = { id: string; protocol: string; label: string; color: string | null; enabled: number; status: any; about: any; channels: any[]; restarts: number }
+export type Radio = { id: string; protocol: string; label: string; color: string | null; enabled: number; status: any; about: any; channels: any[]; restarts: number; link?: { how: string; note: string }; last_heard?: number | null }
 
 export const app = $state({
   config: null as any,
