@@ -90,7 +90,8 @@ class Bugs:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("README.txt", "MeshFu bug report %s.\n\nreport.txt     what the person wrote\npage.json      what the page knew: build, browser, screen, errors it ran into\n"
-                       "snapshot.json  versions, radio states, row counts, settings\nlog.txt        the server log held in memory\n\n"
+                       "snapshot.json  versions, radio states, row counts, settings\nlog.txt        the server log held in memory (it starts again at every restart)\n"
+                       "log-file.txt   the end of the log kept on disk, when that is switched on\n\n"
                        "Before this was written, text that looked like a key, password, token, channel link or position was replaced%s.\n"
                        "That is done by pattern and can miss things. The log and the report can name radios, nodes and people.\nREAD IT BEFORE YOU SEND IT ON.\n" % (
                            rid, ", and so were network addresses" if hide else "; network addresses were left in, as asked"))
@@ -98,6 +99,9 @@ class Bugs:
             z.writestr("page.json", json.dumps(scrub_all(page, hide), indent=1, default=str))
             z.writestr("snapshot.json", json.dumps(snap, indent=1, default=str))
             z.writestr("log.txt", scrub(self.upkeep.log_text(), hide))
+            kept = self._file_log()
+            if kept:                                        # the log from before the last restart, when it is kept in a file
+                z.writestr("log-file.txt", scrub(kept, hide))
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         with open(os.open(os.path.join(self.dir, rid + ".zip"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
             fh.write(buf.getvalue())
@@ -108,6 +112,16 @@ class Bugs:
         self._save(rows[:KEEP])
         self.upkeep.note("info", "bug report %s filed" % rid, "bugs")
         return row
+
+    def _file_log(self, most=400000):
+        """The end of the log kept on disk (Settings, Server), or "" when none is kept."""
+        try:
+            path = self.upkeep._log_path()
+            with open(path, "rb") as fh:
+                fh.seek(max(0, os.path.getsize(path) - most))
+                return fh.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
 
     def _unlink(self, rid):
         try:

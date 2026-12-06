@@ -39,6 +39,12 @@ def test_report(client):
     assert "SECRETTOKEN99" not in everything and "192.168.7.7" not in everything and "PAGETOKEN123" not in everything and "tok" not in json.loads(z.read("snapshot.json")).get("settings", {}).values()
     assert "The map stayed blank" in z.read("report.txt").decode() and "driver said" in z.read("log.txt").decode() and "x is undefined" in z.read("page.json").decode()
     assert "log" not in json.loads(z.read("snapshot.json")) and "READ IT BEFORE" in z.read("README.txt").decode()
+    client.put("/api/upkeep", json={"log_file": True}, headers=H)
+    client.app.state.upkeep.note("warning", "kept on disk, password=DISKSECRET7", "test")
+    r3 = client.post("/api/bugs", json={"what": "Third one, with the log file switched on"}, headers=H).json()
+    kept = zipfile.ZipFile(io.BytesIO(client.get("/api/bugs/%s.zip" % r3["id"], headers=H).content)).read("log-file.txt").decode()
+    assert "kept on disk" in kept and "DISKSECRET7" not in kept
+    client.delete("/api/bugs/%s" % r3["id"], headers=H)
     r2 = client.post("/api/bugs", json={"what": "Second one, with the address 192.168.7.7 kept", "hide_addresses": False}, headers=H).json()
     assert "192.168.7.7" in zipfile.ZipFile(io.BytesIO(client.get("/api/bugs/%s.zip" % r2["id"], headers=H).content)).read("report.txt").decode()
     assert [x["id"] for x in client.get("/api/bugs", headers=H).json()["reports"]] == [r2["id"], r["id"]]
