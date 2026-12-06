@@ -21,6 +21,8 @@ can open. It works with no internet connection.
 - **Emergencies:** MECP reports, an incident list, alarms that repeat until someone answers.
 - **Plugins:** bulletin boards, telemetry, automation rules, games, a public read-only page, and your own in one
   HTML file (`docs/PLUGINS.md`).
+- **Provisioner:** kits of channels, roles, a TAK server and maps, handed to a device as a printed sheet of QR codes
+  or written straight into a connected radio. It does not flash firmware.
 - **Resources:** a dashboard of what MeshFu, each radio and each managed server costs the machine.
 - **Go dark:** one switch that stops every transmitter MeshFu controls and every request to the outside.
 

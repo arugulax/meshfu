@@ -1272,7 +1272,7 @@ def create_app(cfg, host_options=None):
             hub.clients.discard(q)
 
     # ---- the server parts of the built-in plugins answer only while their plugin is switched on
-    PARTS = (("/api/route", "plan"), ("/api/print", "plan"), ("/api/exports", "plan"), ("/api/paper", "plan"), ("/api/weather", "weather"), ("/api/wardrive", "wardrive"), ("/api/stress", "stress"), ("/api/translate", "translate"), ("/api/telemetry", "telemetry"), ("/api/board", "board"), ("/api/resources", "resources"), ("/api/automation", "automation"), ("/api/public", "public"), ("/api/games/tictactoe", "tictactoe"), ("/api/games/checkers", "checkers"), ("/api/games/chess", "chess"), ("/api/irc", "irc"), ("/api/feed", "feed"), ("/api/takadmin", "takadmin"), ("/api/otsadmin", "otsadmin"), ("/api/ftsadmin", "ftsadmin"), ("/api/voice", "voice"), ("/api/video", "video"), ("/api/takstress", "takstress"), ("/api/takserver", "takserver"), ("/api/coverage", "coverage"))
+    PARTS = (("/api/route", "plan"), ("/api/print", "plan"), ("/api/exports", "plan"), ("/api/paper", "plan"), ("/api/weather", "weather"), ("/api/wardrive", "wardrive"), ("/api/stress", "stress"), ("/api/translate", "translate"), ("/api/telemetry", "telemetry"), ("/api/board", "board"), ("/api/provision", "provision"), ("/api/resources", "resources"), ("/api/automation", "automation"), ("/api/public", "public"), ("/api/games/tictactoe", "tictactoe"), ("/api/games/checkers", "checkers"), ("/api/games/chess", "chess"), ("/api/irc", "irc"), ("/api/feed", "feed"), ("/api/takadmin", "takadmin"), ("/api/otsadmin", "otsadmin"), ("/api/ftsadmin", "ftsadmin"), ("/api/voice", "voice"), ("/api/video", "video"), ("/api/takstress", "takstress"), ("/api/takserver", "takserver"), ("/api/coverage", "coverage"))
 
     @app.middleware("http")
     async def plugin_parts(request: Request, call_next):
@@ -2155,6 +2155,60 @@ def create_app(cfg, host_options=None):
     from ..services.takadmin import TakAdmin, TakAdminError
     takadmin = TakAdmin(store, cfg.data_dir, vault)
     app.state.takadmin = takadmin
+
+    # ---- the Provisioner plugin (services/provision.py): kits, sheets with QR codes, and writing a kit into a radio
+    from ..services.provision import Provision, ProvisionError
+    provision = Provision(store, library, takadmin, maps, radios)
+    app.state.provision = provision
+
+    async def provision_job(job):
+        try:
+            out = job()
+            return await out if asyncio.iscoroutine(out) else out
+        except (ProvisionError, TakAdminError, RadioError, MapsError) as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/provision")
+    def provision_view(who=admin):
+        return provision.view()
+
+    @app.post("/api/provision/kits")
+    async def provision_kit(body: dict = Body(...), who=admin):
+        kit = await provision_job(lambda: provision.save_kit(body))
+        store.audit(who["name"], "provisioning kit saved", kit["name"])
+        return provision.view()
+
+    @app.delete("/api/provision/kits/{kit_id}")
+    def provision_kit_remove(kit_id: str, who=admin):
+        provision.remove_kit(kit_id)
+        return provision.view()
+
+    @app.post("/api/provision/sheet")
+    async def provision_sheet(request: Request, body: dict = Body(...), who=admin):
+        base = str(body.get("base") or "%s://%s" % (request.url.scheme, request.headers.get("host") or ""))
+        try:                                         # making a TAK user can take seconds: off the event loop
+            sheet = await asyncio.get_running_loop().run_in_executor(None, lambda: provision.sheet(str(body.get("kit") or ""), body.get("who"), base, bool(body.get("tak", True))))
+        except (ProvisionError, TakAdminError, RadioError, MapsError) as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "provisioning sheet made", "%s for %s (it holds channel keys%s)" % (sheet["kit"], sheet["who"], " and a TAK sign-in" if sheet.get("tak") else ""))
+        return sheet
+
+    @app.post("/api/provision/write")
+    async def provision_write(body: dict = Body(...), who=admin):
+        radio_or_404(str(body.get("radio") or ""))
+        out = await provision_job(lambda: provision.write(str(body.get("kit") or ""), body["radio"], body.get("who")))
+        store.audit(who["name"], "provisioning kit written to a radio", "%s: %s" % (body["radio"], ", ".join(out["done"])))
+        return out
+
+    @app.get("/provision/get/{token}/{index}")
+    def provision_get(token: str, index: int):
+        """A map file or TAK package behind a sheet's link. No sign-in: the link is the secret, and it ends after a day."""
+        if not plugins.on("provision"):
+            raise HTTPException(404, "Not found.")
+        f = provision.fetch(token, index)
+        if not f or not os.path.isfile(f[1]):
+            raise HTTPException(404, "This link is unknown or has ended. Ask for a new sheet.")
+        return FileResponse(f[1], media_type=f[2], filename=f[0])
 
     # ---- the Resources plugin (services/resources.py): what MeshFu, its radios and the servers it manages cost this machine
     from ..services.resources import Resources

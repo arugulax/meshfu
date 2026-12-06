@@ -456,3 +456,14 @@ another machine and started there, MeshFu offers to start the TAK server again o
   name for the address, the statement, the switch; texts of at most 40 characters ending "de <call sign>", one in
   thirty seconds, nothing sent unasked.
 - The Resources plugin shows processor and memory of the server, each radio's process and each managed container.
+
+## Provisioner (2026-12-06)
+
+A plugin (`services/provision.py`) that hands a device what it should know, and never what it runs: no firmware is
+written. A kit bundles channels from the key library, a mesh role, region and preset, a TAK server with team and role,
+and offline map files. From a kit: a sheet for one person or device, to print, with one QR code that sets every channel
+in the Meshtastic app, one that enrolls a TAK device (a user is made for it), one per map file, and one for MeshFu; or
+the kit written straight into a radio connected to the server. The Meshtastic code format has no place for the device
+role, so the sheet prints it for the person to set and the direct write sets it. Map files and TAK packages are fetched
+through links that need no sign-in and end after a day. A sheet holds keys: making one is logged and it says so on its
+face.
