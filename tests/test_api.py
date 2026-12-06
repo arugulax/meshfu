@@ -98,6 +98,7 @@ def test_a_radios_options_are_kept_sealed_and_never_shown(tmp_path):
 
 
 def test_how_a_radio_is_reached_is_said(client):
+    H = {"Authorization": "Bearer tok"}
     client.post("/api/kinds/reticulum", json={"accept": True}, headers=H)
     client.post("/api/radios", json={"protocol": "demo", "conn": "x"}, headers=H)
     r = client.post("/api/radios", json={"protocol": "meshtastic", "conn": "tcp:127.0.0.1:1"}, headers=H).json()
