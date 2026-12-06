@@ -34,6 +34,7 @@ export const app = $state({
   prefs: null as any,                        // choices for the whole server (the color of our own nodes)
   location: null as any,
   showLocation: false,
+  showBug: false,
   alerts: (localStorage.getItem('meshfu-alerts') || 'private') as 'off' | 'private' | 'all',
   packets: [] as any[],
   tak: null as any,

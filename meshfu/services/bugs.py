@@ -1,0 +1,127 @@
+"""Report a bug: what a person saw, with what the server knows about itself at that moment, in one file to pass on.
+
+Anyone signed in can file a report. It is kept in the data folder (bugs/) for the administrator, who downloads it and
+sends it to whoever is helping, for example as an attachment to an issue. MeshFu itself sends it nowhere.
+
+A report is a zip of: report.txt (the person's words), page.json (what the page knew: its build, the browser, the
+screen open, errors the page ran into), snapshot.json (versions, radio states, row counts, settings) and log.txt (the
+server log held in memory). Before anything is written, text is scrubbed of what looks like a key, a password, a
+token, a channel link or a position, and, unless asked otherwise, of network addresses. Scrubbing is by pattern and
+can miss things: the file says so, and it is meant to be read before it is sent on.
+"""
+import io, json, os, re, secrets, time, zipfile
+
+KEEP, MAX_TEXT, MAX_PAGE = 30, 6000, 40000
+ISSUES = "https://github.com/arugulax/meshfu/issues/new"
+ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+_SCRUBS = [
+    (re.compile(r"(?i)\b(bearer|basic)\s+[^\s\",;]+"), r"\1 [removed]"),
+    (re.compile(r"(https?://meshtastic\.org/e/\S*|meshcore://\S+|tak://\S+|lxmf?://\S+)", re.I), "[link removed]"),
+    (re.compile(r"(?i)\b(pass(?:word|phrase|code|wd)?|token|secret|psk|api[_-]?key|key|authorization|bearer|cookie)(\"?\s*[=:]\s*\"?|\s+)(?!\[)[^\s\",;]{4,}"), r"\1\2[removed]"),
+    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[hex removed]"),
+    (re.compile(r"(?<![A-Za-z0-9+/_-])(?=[A-Za-z0-9+/_-]*[0-9])(?=[A-Za-z0-9+/_-]*[a-z])(?=[A-Za-z0-9+/_-]*[A-Z])[A-Za-z0-9+/_-]{28,}={0,2}"), "[key-like text removed]"),
+    (re.compile(r"-?\b\d{1,3}\.\d{4,}\b"), "[position]"),
+]
+_ADDRESSES = [(re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[address]"), (re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b"), "[hardware address]"),
+              (re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b"), "[address]")]
+
+
+class BugError(Exception):
+    pass
+
+
+def scrub(text, addresses=True):
+    """The text without what looks like a secret or a position; with addresses=True also without network addresses."""
+    text = str(text)
+    for pattern, put in _SCRUBS + (_ADDRESSES if addresses else []):
+        text = pattern.sub(put, text)
+    return text
+
+
+def scrub_all(value, addresses=True):
+    """scrub() over every string inside lists and dicts; a value under a name that says secret is dropped whole."""
+    if isinstance(value, dict):
+        return {k: ("[removed]" if re.search(r"(?i)pass|token|secret|psk|key_b64|\bkey\b", str(k)) and isinstance(v, (str, bytes)) else scrub_all(v, addresses)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_all(v, addresses) for v in value]
+    return scrub(value, addresses) if isinstance(value, str) else value
+
+
+class Bugs:
+    def __init__(self, data_dir, upkeep):
+        self.dir, self.upkeep = (os.path.join(data_dir, "bugs") if data_dir else ""), upkeep
+
+    def _index(self):
+        try:
+            with open(os.path.join(self.dir, "index.json"), encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return []
+
+    def _save(self, rows):
+        path = os.path.join(self.dir, "index.json")
+        with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+            json.dump(rows, fh)
+        os.replace(path + ".new", path)
+
+    def list(self, name=None):
+        """Reports, newest first; with a name, that person's own only."""
+        return [r for r in self._index() if name is None or r["by"] == name]
+
+    def report(self, who, body, about):
+        """Make and keep a report. Returns its row: {id, t, by, role, title, bytes}."""
+        if not self.dir:
+            raise BugError("This server keeps nothing on disk, so it cannot keep a report.")
+        what = str(body.get("what") or "").strip()[:MAX_TEXT]
+        if len(what) < 10:
+            raise BugError("Say what went wrong, in a sentence or more.")
+        hide = body.get("hide_addresses", True) is not False
+        page = body.get("page") if isinstance(body.get("page"), dict) else {}
+        if len(json.dumps(page, default=str)) > MAX_PAGE:
+            page = {"note": "what the page sent was too large and was left out"}
+        now = time.time()
+        rid = "%s-%s" % (time.strftime("%Y%m%d-%H%M%S", time.localtime(now)), secrets.token_hex(3))
+        parts = [("What went wrong", what), ("What I did before it", str(body.get("steps") or "").strip()[:MAX_TEXT]), ("What I expected", str(body.get("expected") or "").strip()[:MAX_TEXT])]
+        text = "MeshFu bug report %s\nMeshFu %s, page build %s, %s, Python %s\nFiled by a person signed in as: %s\n\n" % (
+            rid, about.get("version"), about.get("build") or "unknown", about.get("system"), about.get("python"), who["role"])
+        text += "".join("## %s\n%s\n\n" % (h, scrub(t, hide) or "(nothing written)") for h, t in parts)
+        snap = scrub_all(self.upkeep.snapshot(about), hide)
+        snap.pop("log", None)                               # the log is its own file
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("README.txt", "MeshFu bug report %s.\n\nreport.txt     what the person wrote\npage.json      what the page knew: build, browser, screen, errors it ran into\n"
+                       "snapshot.json  versions, radio states, row counts, settings\nlog.txt        the server log held in memory\n\n"
+                       "Before this was written, text that looked like a key, password, token, channel link or position was replaced%s.\n"
+                       "That is done by pattern and can miss things. The log and the report can name radios, nodes and people.\nREAD IT BEFORE YOU SEND IT ON.\n" % (
+                           rid, ", and so were network addresses" if hide else "; network addresses were left in, as asked"))
+            z.writestr("report.txt", text)
+            z.writestr("page.json", json.dumps(scrub_all(page, hide), indent=1, default=str))
+            z.writestr("snapshot.json", json.dumps(snap, indent=1, default=str))
+            z.writestr("log.txt", scrub(self.upkeep.log_text(), hide))
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        with open(os.open(os.path.join(self.dir, rid + ".zip"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+            fh.write(buf.getvalue())
+        row = {"id": rid, "t": now, "by": who["name"], "role": who["role"], "title": " ".join(what.split())[:90], "bytes": len(buf.getvalue())}
+        rows = [row] + self._index()
+        for old in rows[KEEP:]:
+            self._unlink(old["id"])
+        self._save(rows[:KEEP])
+        self.upkeep.note("info", "bug report %s filed" % rid, "bugs")
+        return row
+
+    def _unlink(self, rid):
+        try:
+            os.unlink(os.path.join(self.dir, rid + ".zip"))
+        except OSError:
+            pass
+
+    def path(self, rid, name=None):
+        """The file of a report, or None: unknown, or (with a name) not that person's."""
+        row = next((r for r in self._index() if r["id"] == rid), None) if ID.match(rid or "") else None
+        path = os.path.join(self.dir, rid + ".zip") if row and (name is None or row["by"] == name) else ""
+        return path if path and os.path.isfile(path) else None
+
+    def remove(self, rid):
+        if ID.match(rid or ""):
+            self._unlink(rid)
+            self._save([r for r in self._index() if r["id"] != rid])

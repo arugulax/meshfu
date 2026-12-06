@@ -1547,6 +1547,38 @@ def create_app(cfg, host_options=None):
         store.audit(who["name"], "support bundle downloaded", "")
         return Response(upkeep.bundle(about_view()), media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="meshfu-support-%s.zip"' % time.strftime("%Y%m%d-%H%M")})
 
+    # ---- report a bug (services/bugs.py): for anyone signed in; kept here for the administrator, sent nowhere
+    from ..services.bugs import Bugs, BugError, ISSUES
+    bugs = Bugs(cfg.data_dir if cfg.db_path != ":memory:" else "", upkeep)
+    app.state.bugs = bugs
+
+    @app.post("/api/bugs")
+    def bug_report(body: dict = Body(...), who=viewer):
+        try:
+            row = bugs.report(who, body, about_view())
+        except BugError as e:
+            raise HTTPException(400, str(e))
+        store.audit(who["name"], "bug report filed", row["id"])
+        if who["role"] != "admin":
+            upkeep.alert("bug:" + row["id"], "bug", "info", "Bug report filed", "%s filed a bug report. It is under Settings, About." % who["name"], once=False)
+        return dict(row, issues=ISSUES)
+
+    @app.get("/api/bugs")
+    def bug_list(who=viewer):
+        return {"reports": bugs.list(None if who["role"] == "admin" else who["name"]), "issues": ISSUES}
+
+    @app.get("/api/bugs/{rid}.zip")
+    def bug_get(rid: str, who=viewer):
+        path = bugs.path(rid, None if who["role"] == "admin" else who["name"])
+        if not path:
+            raise HTTPException(404, "No such report.")
+        return FileResponse(path, media_type="application/zip", filename="meshfu-bug-%s.zip" % rid)
+
+    @app.delete("/api/bugs/{rid}")
+    def bug_remove(rid: str, who=admin):
+        bugs.remove(rid)
+        return {"reports": bugs.list()}
+
     @app.post("/api/upkeep/clear")
     def upkeep_clear(body: dict = Body(...), who=admin):
         what, radio_id = str(body.get("what") or ""), body.get("radio") or None

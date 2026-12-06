@@ -23,6 +23,8 @@ can open. It works with no internet connection.
   HTML file (`docs/PLUGINS.md`).
 - **Provisioner:** kits of channels, roles, a TAK server and maps, handed to a device as a printed sheet of QR codes
   or written straight into a connected radio. It does not flash firmware.
+- **Report a bug:** anyone signed in can file a report; it is saved on the server with a log dump, scrubbed of what
+  looks like a key, password or position, for the administrator to read and pass on. MeshFu sends it nowhere.
 - **Resources:** a dashboard of what MeshFu, each radio and each managed server costs the machine.
 - **Go dark:** one switch that stops every transmitter MeshFu controls and every request to the outside.
 

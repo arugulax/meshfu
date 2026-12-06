@@ -1,6 +1,7 @@
 <script lang="ts">
   // About: what this copy of MeshFu is, under which terms, and what it is made of (meshfu/licenses.py). For everyone who signs in.
   import { api } from '../lib/api'
+  import { app } from '../lib/state.svelte'
 
   let about: any = $state(null), lic: any = $state(null), showLic = $state('')
   api('/api/upkeep/about').then((v) => (about = v)).catch(() => {})
@@ -17,6 +18,7 @@
         <p class="small">License: <span translate="no">{about.license}</span>. Python <span translate="no">{about.python}</span> on <span translate="no">{about.system}</span>. Running for {upFor(about.uptime_s)}.</p>
         <p class="small">MeshFu is free software: you may use it, study it, change it and pass it on under the <strong>GNU General Public License, version 3</strong>. It comes with no warranty, to the extent the law allows. The source code, and the offer to anyone who has a copy to get the source of that copy, are at <a href="https://github.com/arugulax/meshfu" target="_blank" rel="noopener" translate="no">github.com/arugulax/meshfu</a> and <a href="https://meshfu.com/" target="_blank" rel="noopener" translate="no">meshfu.com</a>.</p>
         <p class="small soft">MeshFu runs on a server and is used through a browser, so a system tray, keeping the screen awake, a window's memory and self-updating do not apply here: the browser and the server's own service manager do those jobs.</p>
+        <p><button onclick={() => (app.showBug = true)}>🐞 Report a bug</button></p>
       {:else}<p class="soft">Loading…</p>{/if}
     </div>
     <div class="card">

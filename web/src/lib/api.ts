@@ -1,3 +1,5 @@
+import { noteTrouble } from './bug'
+
 // Every call the page makes to the server. Errors carry the server's own words for a person.
 export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const r = await fetch(path, {
@@ -12,6 +14,7 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
   if (!r.ok) {
     let words = r.statusText
     try { words = (await r.json()).detail || words } catch { /* not JSON */ }
+    noteTrouble('server', `${method} ${path.split('?')[0]}: ${r.status} ${words}`)
     throw new Error(words)
   }
   return r.json()

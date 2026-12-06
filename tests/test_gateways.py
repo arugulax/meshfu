@@ -256,6 +256,7 @@ def test_sms(modem):
         assert d.me["id"] == "+15550100"
         assert facts(pkts[0], "message")[0]["text"] == "are you ok?" and facts(pkts[0], "message")[0]["peer"] == "+15550123"
         assert not facts(pkts[1], "message") and pkts[1]["info"]["not_allowed"]           # a number not on the list is logged, not shown
+        assert wait(lambda: len(json.loads((modem / "box.json").read_text())) == 1, 10)   # the delete follows the packet: give it its moment
         box = json.loads((modem / "box.json").read_text())
         assert sorted(k[-1] for k in box) == ["3"]                                        # read ones deleted as asked; the unfinished one left
         sent = d.send_text("I'm fine, \"home\" soon", peer="+15550123")
