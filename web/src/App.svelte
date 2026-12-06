@@ -239,7 +239,8 @@
   .ico { display: none; }
   .alerts { width: auto; background: transparent; color: var(--head-ink); border-color: transparent; }
   .alerts option { color: var(--ink); background: var(--panel); }      /* the opened list follows the theme: it was dark text on a dark list in dark themes */
-  .banner { background: #7a4b00; color: #fff; padding: 0.5em 0.9em; display: flex; gap: 1em; align-items: center; }
+  .banner { background: #7a4b00; color: #fff; padding: 0.5em 0.9em; display: flex; gap: 0.5em 1em; align-items: center; flex-wrap: wrap; }
+  .banner :global(.grow) { min-width: min(16em, 100%); } .banner button:not(.primary) { color: var(--ink); }      /* the banner's white text is not for a button with a light face */
   .alarm { background: #a11; font-weight: 600; }
   .body { flex: 1; min-height: 0; display: flex; position: relative; }
   nav.side { width: 13.5em; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); transition: width 0.12s; }
@@ -256,7 +257,7 @@
   .sidebox { margin: 0; padding: 0.6em 0.9em; display: flex; gap: 0.4em; align-items: center; border-top: 1px solid var(--line); }
   .shade { display: none; }
   main { flex: 1; min-height: 0; min-width: 0; display: flex; }
-  .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; } .pane.several { border-right: 2px solid var(--line); }
+  .pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; } .pane.several { border-right: 2px solid var(--line); }
   .pane.dense :global(button), .pane.dense :global(input), .pane.dense :global(select) { padding-top: 0.15em; padding-bottom: 0.15em; } .pane.dense :global(.card) { padding: 0.5em; } .pane.dense :global(td), .pane.dense :global(th) { padding-top: 0.05em; padding-bottom: 0.05em; }
   .panehead { display: flex; gap: 0.6em; align-items: center; padding: 0.2em 0.6em; background: var(--panel); border-bottom: 1px solid var(--line); } .panehead button { padding: 0 0.4em; }
   .panebody { flex: 1; min-height: 0; display: flex; }

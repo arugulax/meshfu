@@ -78,13 +78,13 @@
 </div>
 
 <style>
-  .inbox { flex: 1; display: flex; min-width: 0; }
+  .inbox { flex: 1; display: flex; min-width: 0; min-height: 0; }
   aside { width: 20em; max-width: 40%; overflow-y: auto; border-right: 1px solid var(--line); background: var(--panel); }
   .search { padding: 0.5em; border-bottom: 1px solid var(--line); }
   :global(:root[data-side="right"]) .inbox { flex-direction: row-reverse; } :global(:root[data-side="right"]) aside { border-right: 0; border-left: 1px solid var(--line); }
   .thread { display: flex; flex-direction: column; gap: 0.15em; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 0.6em 0.8em; background: none; }
   .thread.on { background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
-  .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }     /* min-height 0: the message list scrolls, not the page */
   .back { display: none; margin: 0.4em; align-self: flex-start; }
   @media (max-width: 700px) {
     aside { width: 100%; max-width: none; border: 0; }

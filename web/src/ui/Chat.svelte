@@ -185,9 +185,9 @@
 
 <style>
   .empty { flex: 1; display: grid; place-items: center; }
-  .chat { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--panel); }
+  .chat { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
   .top { padding: 0.6em 0.8em; border-bottom: 1px solid var(--line); }
-  .list { flex: 1; overflow-y: auto; padding: 0.8em; display: flex; flex-direction: column; gap: 0.5em; }
+  .list { flex: 1; min-height: 0; overflow-y: scroll; padding: 0.8em; display: flex; flex-direction: column; gap: 0.5em; }
   .list > :first-child { margin-top: auto; }
   .msg { max-width: 80%; align-self: flex-start; }
   .msg.tx { align-self: flex-end; text-align: right; }
