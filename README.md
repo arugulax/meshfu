@@ -65,6 +65,4 @@ named here.
 
 ## Related projects
 
-- [Pi Radio Head](https://github.com/arugulax/pi-radiohead) (complementary, experimental): a Raspberry Pi with USB
-  LoRa sticks that serves its radios to MeshFu over the network.
 - [JinxMesh](https://jinxmesh.com/) (associated): unofficial firmware builds for mesh radios, with a web flasher.
