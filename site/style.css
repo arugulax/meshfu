@@ -97,8 +97,9 @@ h3.sub { font-size: 1rem; margin-top: 2.2rem; }
 .cardlink { display: flex; gap: 1rem; align-items: flex-start; padding: 1.1rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--sheet); color: var(--ink); text-decoration: none; }
 .cardlink:hover { border-color: var(--signal); } .cardlink img { flex: none; } .cardlink strong { font-family: var(--display); }
 .back { font-family: var(--display); font-size: 0.85rem; color: var(--night-soft); text-decoration: none; }
-.hero.single { grid-template-columns: minmax(0, 1fr) auto; } .hero.single img { width: 9rem; height: 9rem; }
-@media (max-width: 760px) { .hero.single img { width: 5rem; height: 5rem; } }
+.hero.single { grid-template-columns: minmax(0, 1fr); }
+/* a product's mark sits to the left of its name, as the MeshFu mark does in the masthead */
+h1.named { display: flex; align-items: center; gap: 0.3em; } h1.named img { width: 1.2em; height: 1.2em; flex: none; }
 td.no { color: var(--soft); }
 
 /* the light/dark switch, put in the masthead by theme.js */
