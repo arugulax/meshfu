@@ -114,7 +114,7 @@ standalone engine can later be adopted by a MeshFu: MeshFu connects to its API i
 - Use: choose a propagation node by hand or automatically (nearest, most reliable), sync on a schedule and on
   demand, show what is waiting.
 - Host: run a propagation node on this server (lxmd-equivalent), with storage limits, peering with other
-  propagation nodes, and statistics. One switch on a RadioHead or a fieldbox makes it the area's mailbox.
+  propagation nodes, and statistics. One switch on a RadioHead or a field server makes it the area's mailbox.
 
 ### 4. People, identities and discovery
 
