@@ -89,3 +89,14 @@ details .scroll { margin: 0; border: 0; border-top: 1px solid var(--rule); borde
 footer { padding: 2.2rem 0 3rem; color: var(--soft); font-size: 0.9rem; }
 footer p { margin-top: 0.6rem; }
 @media (max-width: 760px) { .hero { grid-template-columns: 1fr; padding-top: 1.5rem; } body { font-size: 16px; } }
+
+/* experimental marks, the complementary projects, sub-pages */
+.exp { display: inline-block; font-family: var(--display); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--beacon); border: 1px solid currentColor; border-radius: 3px; padding: 0 0.4rem; vertical-align: 0.15em; white-space: nowrap; }
+h3.sub { font-size: 1rem; margin-top: 2.2rem; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 1.2rem; margin-top: 1.6rem; }
+.cardlink { display: flex; gap: 1rem; align-items: flex-start; padding: 1.1rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--sheet); color: var(--ink); text-decoration: none; }
+.cardlink:hover { border-color: var(--signal); } .cardlink img { flex: none; } .cardlink strong { font-family: var(--display); }
+.back { font-family: var(--display); font-size: 0.85rem; color: var(--night-soft); text-decoration: none; }
+.hero.single { grid-template-columns: minmax(0, 1fr) auto; } .hero.single img { width: 9rem; height: 9rem; }
+@media (max-width: 760px) { .hero.single img { width: 5rem; height: 5rem; } }
+td.no { color: var(--soft); }

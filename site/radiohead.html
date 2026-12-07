@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshFu Radio head</title>
+<meta name="description" content="MeshFu Radio head: a Raspberry Pi image that holds USB LoRa radios where the antennas are, for a MeshFu server elsewhere on the network. Version 0.5, experimental.">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="mast">
+  <div class="wrap">
+    <div class="bar">
+      <a class="brand" href="index.html"><img src="img/logo.svg" alt="">MeshFu</a>
+      <nav aria-label="Pages">
+        <a href="index.html">MeshFu</a>
+        <a href="pocket.html">Pocket</a>
+        <a href="radiohead.html">Radio head</a>
+        <a href="licenses.html">Licenses</a>
+      </nav>
+    </div>
+    <div class="hero single" id="top">
+      <div>
+        <span class="status">Version 0.5 · experimental</span>
+        <h1>MeshFu <em>Radio head</em></h1>
+        <p>A Raspberry Pi image that holds your LoRa radios where the antennas are: up in the attic, on the mast, in the vehicle. MeshFu runs on a machine somewhere else and reaches the radios over the network.</p>
+        <p>It has no screens and no apps of its own. It keeps radios running, and that is all it does.</p>
+      </div>
+      <img src="img/icon.svg" alt="" width="144" height="144">
+    </div>
+  </div>
+</header>
+
+<main>
+<section id="what">
+  <div class="wrap">
+    <div class="kicker">What it does</div>
+    <h2>One stick, one job</h2>
+    <p class="lede">Each USB LoRa stick plugged into the Pi is given a role. The role decides which program owns the stick, and MeshFu connects to that program as one of its radios.</p>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Role</th><th>Program on the Pi</th><th>How MeshFu reaches it</th></tr></thead>
+        <tbody>
+          <tr><td>Meshtastic</td><td>meshtasticd</td><td>Meshtastic's network interface, one port per stick</td></tr>
+          <tr><td>MeshCore</td><td>openHop, as a companion radio</td><td>MeshCore's companion interface, one port per stick</td></tr>
+          <tr><td>Reticulum <span class="exp">Experimental</span></td><td>The LoRaHAM daemon and Reticulum's rnsd</td><td>A Reticulum network link</td></tr>
+          <tr><td>GPS (optional)</td><td>gpsd and chrony</td><td>Position for MeshFu, and time for the Pi when there is no internet</td></tr>
+          <tr><td>Aircraft (optional)</td><td>An ADS-B decoder for a receiver dongle</td><td>MeshFu's ADS-B feed. Included, not yet proven</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Sticks are told apart by their USB serial numbers, not by the order they are plugged in, so a stick keeps its role when it is moved to another port.</p>
+  </div>
+</section>
+
+<section id="built">
+  <div class="wrap">
+    <div class="kicker">Built to be left alone</div>
+    <h2>Made for a box nobody looks at</h2>
+    <div class="cols">
+      <div><h3>Safe to pull the plug</h3><p>The system runs read-only, with logs in memory. What the radios need to keep, such as their keys and settings, is on its own small partition, written rarely.</p></div>
+      <div><h3>Restarts itself</h3><p>Every radio program is restarted if it stops, and a hardware watchdog restarts a Pi that hangs.</p></div>
+      <div><h3>No default passwords</h3><p>Sign-in is by key only. The firewall drops everything except the radio ports, and those answer only the MeshFu server they were set up for.</p></div>
+      <div><h3>Set up from the card</h3><p>The first start reads one settings file from the card's boot partition: name, network, the MeshFu server's address, region. It needs no internet.</p></div>
+      <div><h3>Nothing phones home</h3><p>No automatic updates and no checks to outside servers. A new version is a new image.</p></div>
+      <div><h3>Can go dark</h3><p>One command stops every radio program on the Pi, and the rest of it stays up so the radios can be brought back.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="state">
+  <div class="wrap">
+    <div class="kicker">Where it stands</div>
+    <h2>Version 0.5</h2>
+    <div class="plain">
+      <p>The radio head has run on a Raspberry Pi with two USB LoRa sticks, and MeshFu has used it as a radio. It has been used by its makers only. Expect to read the instructions twice.</p>
+      <p>The source and a ready-made image are not published yet. They will be released at <span class="mono">github.com/arugulax/pi-radiohead</span>, with the license of every radio program the image carries.</p>
+      <p>Set each radio's region and power for where you are and for the antenna you use. Using the amateur bands needs a license.</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p><strong>MeshFu</strong> · <a href="index.html">Home</a> · <a href="licenses.html">Licenses and notices</a></p>
+    <p>MeshFu Radio head is an independent project. It is not affiliated with the Raspberry Pi Foundation, Meshtastic LLC, the MeshCore or openHop projects, LoRaHAM, or the Reticulum project.</p>
+    <p>This site loads nothing from any other server and sets no cookies.</p>
+  </div>
+</footer>
+
+</body>
+</html>

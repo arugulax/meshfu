@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshFu Pocket</title>
+<meta name="description" content="MeshFu Pocket: open firmware that turns a small e-ink reader into an e-book reader and a Meshtastic messenger, paired with a radio over Bluetooth. Experimental.">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="mast">
+  <div class="wrap">
+    <div class="bar">
+      <a class="brand" href="index.html"><img src="img/logo.svg" alt="">MeshFu</a>
+      <nav aria-label="Pages">
+        <a href="index.html">MeshFu</a>
+        <a href="pocket.html">Pocket</a>
+        <a href="radiohead.html">Radio head</a>
+        <a href="licenses.html">Licenses</a>
+      </nav>
+    </div>
+    <div class="hero single" id="top">
+      <div>
+        <span class="status">Experimental · not yet released</span>
+        <h1>MeshFu <em>Pocket</em></h1>
+        <p>Open firmware for small e-ink readers. Your reader stays an e-book reader, and it also becomes a messenger for a Meshtastic radio in your pack or on your belt, linked by Bluetooth.</p>
+        <p>An e-ink screen draws no power between changes, so messages can sit on the reader while the radio does the listening.</p>
+      </div>
+      <img src="img/pocket-logo.svg" alt="The MeshFu Pocket logo: an e-reader outline with the MeshFu lambda." width="144" height="144">
+    </div>
+  </div>
+</header>
+
+<main>
+<section id="devices">
+  <div class="wrap">
+    <div class="kicker">Readers</div>
+    <h2>Which readers it runs on</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Reader</th><th>State</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>Xteink X4 Pro</td><td class="yes">Fully functional</td><td>The lead device. Everything on this page runs on it.</td></tr>
+          <tr><td>Xteink X3</td><td class="rx-only">Limited capabilities due to hardware constraints</td><td>A smaller chip with no extra memory: Bluetooth and chat share what there is, so message limits are smaller. Reading, pairing, syncing and chat from the buttons work.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Installing it replaces the reader's own firmware. The reader's original firmware is read out and kept before anything is written, so it can be put back.</p>
+  </div>
+</section>
+
+<section id="what">
+  <div class="wrap">
+    <div class="kicker">What it does</div>
+    <h2>A reader first, a messenger when you need one</h2>
+    <div class="cols">
+      <div><h3>Still an e-reader</h3><p>Continue where you left off, your library, browse files on the card, and OPDS catalogs. File transfer from a computer is in Settings.</p></div>
+      <div><h3>Pairs with a Meshtastic radio</h3><p>The reader pairs with your radio by Bluetooth with its PIN, then syncs nodes, channels and messages. It connects when it needs to and lets go again, to save both batteries.</p></div>
+      <div><h3>Chat</h3><p>A conversation list, message bubbles, replies and delivery status, with a live session while the chat is open. On button-only readers, replies can be picked from a short list before the keyboard.</p></div>
+      <div><h3>Checks for you</h3><p>The reader looks for new messages on a schedule you choose (off, or every 5 to 60 minutes) and shows an envelope in the header and in the reading status bar when a direct message is waiting.</p></div>
+      <div><h3>Even asleep <span class="exp">Not yet proven</span></h3><p>As an option, a sleeping reader wakes on a timer, checks, and goes back to sleep unless a direct message arrived.</p></div>
+      <div><h3>Home is one swipe away</h3><p>A home screen with Read, Mesh and Settings. Swiping up from the bottom edge goes home from any screen, including the middle of a book.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="next">
+  <div class="wrap">
+    <div class="kicker">Next</div>
+    <h2>What is planned</h2>
+    <div class="plain">
+      <p>Maps and simple navigation; word suggestions and a quicker keyboard for button-only readers; more of the Meshtastic app's settings on the reader itself.</p>
+      <p>Pocket is built to stay quick: features load when their screen opens and let go when it closes, nothing new runs at start-up, and every feature's memory cost is measured on the device before it ships.</p>
+    </div>
+  </div>
+</section>
+
+<section id="terms">
+  <div class="wrap">
+    <div class="kicker">Source and credits</div>
+    <h2>Built on CrossPoint Reader</h2>
+    <div class="plain">
+      <p>MeshFu Pocket is based on <a href="https://github.com/crosspoint-reader/crosspoint-reader">CrossPoint Reader</a>, open firmware for these readers under the MIT license, and keeps its notices. Pocket is a separate project and is not made or endorsed by the CrossPoint authors. Its Meshtastic support is written from scratch for the reader.</p>
+      <p>The source will be published with the first release. Until then there is nothing to download.</p>
+      <p>Meshtastic® is a registered trademark of Meshtastic LLC. Xteink is the maker of the readers named here; MeshFu Pocket is not affiliated with Xteink.</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p><strong>MeshFu</strong> · <a href="index.html">Home</a> · <a href="licenses.html">Licenses and notices</a></p>
+    <p>MeshFu Pocket is an independent project. It is not affiliated with Meshtastic LLC, Xteink, or the CrossPoint Reader project.</p>
+    <p>This site loads nothing from any other server and sets no cookies.</p>
+  </div>
+</footer>
+
+</body>
+</html>

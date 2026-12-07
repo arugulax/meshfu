@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MeshFu</title>
-<meta name="description" content="MeshFu is a self-hosted web client for mesh radios: Meshtastic, MeshCore, Reticulum and more in one page, with maps, route planning, TAK and emergency tools. Free software under the GPL.">
+<meta name="description" content="MeshFu is a self-hosted web client for mesh radios: Meshtastic, MeshCore, experimental Reticulum and more in one page, with maps, route planning, TAK, device provisioning and emergency tools. Free software under the GPL.">
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -20,13 +20,15 @@
         <a href="#tak">TAK</a>
         <a href="#install">Install</a>
         <a href="#licenses">Licenses</a>
+        <a href="pocket.html">Pocket</a>
+        <a href="radiohead.html">Radio head</a>
       </nav>
     </div>
     <div class="hero" id="top">
       <div>
         <span class="status">Version 0.9 · beta</span>
         <h1>Every mesh radio you own, <em>in one browser tab.</em></h1>
-        <p>MeshFu is a server you run yourself. It connects to your Meshtastic, MeshCore and Reticulum radios at the same time and puts their messages, nodes and maps on one page that any phone, tablet or computer on your network can open.</p>
+        <p>MeshFu is a server you run yourself. It connects to your Meshtastic and MeshCore radios, and experimentally to Reticulum, at the same time and puts their messages, nodes and maps on one page that any phone, tablet or computer on your network can open.</p>
         <p>It works with no internet connection, and it can be told to go silent.</p>
         <div class="cta">
           <a class="btn go" href="#install">How it installs</a>
@@ -65,7 +67,30 @@
       <div><h3>Go dark</h3><p>One switch stops every transmitter MeshFu controls and every request to the outside, and says which radios it could not silence.</p></div>
       <div><h3>Your own languages</h3><p>The page ships in English with Spanish and French language packs. Incoming messages can be translated on the server, with no outside service.</p></div>
       <div><h3>Resources in view</h3><p>A dashboard shows what MeshFu, each radio and each TAK, voice or video server costs the machine in processor and memory.</p></div>
-      <div><h3>Plugins</h3><p>Bulletin boards, telemetry charts, wardriving, automation rules, games and more are plugins you switch on. You can write your own in one HTML file.</p></div>
+      <div><h3>Plugins</h3><p>Most of what follows is a plugin you switch on or off. You can write your own in one HTML file.</p></div>
+      <div><h3>Says what "connected" means</h3><p>Every radio shows how it is reached and when it last heard anything, so a link that is up but silent is not mistaken for a working radio.</p></div>
+      <div><h3>Report a bug</h3><p>Anyone signed in can file a report with a dump of the server's log. Text that looks like a key, password or position is removed first, and the report stays on your server until you pass it on.</p></div>
+    </div>
+    <h3 class="sub">Plugins in the box</h3>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Plugin</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td>Provisioner</td><td>Get a phone or radio ready without typing into it: kits of channels, roles, a TAK server and maps, handed over as a printed sheet of QR codes or written straight into a connected radio. It does not flash firmware.</td></tr>
+          <tr><td>Bulletin board</td><td>Notices that stay: named boards of short posts, read and written on the page and by nodes over the mesh.</td></tr>
+          <tr><td>Telemetry</td><td>Battery, voltage, channel use, temperature, humidity, pressure and signal for every node, with charts over time.</td></tr>
+          <tr><td>Automation</td><td>Rules that act by themselves when a message arrives, a new node is heard, or a node enters or leaves an area: reply, alert, notify by e-mail or chat apps through Apprise.</td></tr>
+          <tr><td>Public page</td><td>A read-only page for people without an account, to link to or embed: the nodes heard and the messages you choose to show.</td></tr>
+          <tr><td>Chat apps (IRC)</td><td>Use the mesh from Pidgin, HexChat or any IRC app: every channel is a room, nodes are nicknames.</td></tr>
+          <tr><td>Data feed</td><td>Hand messages, packets and node updates to other tools as they happen, over MQTT.</td></tr>
+          <tr><td>Translation</td><td>Detect the language of chat messages and translate them on this server, with no internet.</td></tr>
+          <tr><td>Wardrive</td><td>Log where each packet was heard and how strongly while the server moves, then see coverage on the map.</td></tr>
+          <tr><td>Network stress test</td><td>Probe the nodes of a private channel round after round and report delivery rate and response times.</td></tr>
+          <tr><td>Weather</td><td>Weather overlays, a point forecast and active warnings. The only part of MeshFu that reaches the internet on its own, and only when switched on.</td></tr>
+          <tr><td>Games</td><td>Tic-tac-toe (compatible with the Mesh-Tac-Toe app), checkers and chess against another node, one short line per move.</td></tr>
+          <tr><td>Resources</td><td>What MeshFu, each radio and each TAK, voice or video server costs the machine.</td></tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </section>
@@ -81,7 +106,7 @@
         <tbody>
           <tr><td>Meshtastic</td><td>USB, network or Bluetooth</td><td class="yes">Send and receive</td><td>Channels, direct messages, replies, reactions, waypoints, radio settings, backup and restore</td></tr>
           <tr><td>MeshCore</td><td>USB, network or Bluetooth (companion radio)</td><td class="yes">Send and receive</td><td>Channels, direct messages with delivery confirmation, contacts by card, repeater management</td></tr>
-          <tr><td>Reticulum (LoRa only for now)</td><td>A Reticulum node of yours that has a LoRa radio</td><td class="yes">Send and receive</td><td>Direct conversations, files, pages, over LoRa. Full Reticulum support is planned. Its license's conditions are shown and accepted when it is switched on</td></tr>
+          <tr><td>Reticulum <span class="exp">Experimental</span></td><td>A Reticulum node of yours that has a LoRa radio</td><td class="yes">Send and receive</td><td>LoRa only for now: direct conversations, files and pages. Full Reticulum support is planned. Its license's conditions are shown and accepted when it is switched on</td></tr>
           <tr><td>Meshtastic over MQTT</td><td>An MQTT broker</td><td class="yes">Send and receive</td><td>No radio needed; listen-only by default</td></tr>
           <tr><td>APRS</td><td>The APRS internet service, or a KISS modem such as Direwolf</td><td class="rx-only">Receive</td><td>Sending is a separate step and never on by a call sign alone: as a licensed amateur, or on a radio modem set to GMRS channels with a GMRS call sign</td></tr>
           <tr><td>SMS</td><td>A cellular modem in the server</td><td class="yes">Send and receive</td><td>A phone number is a conversation; a group of numbers can be bridged to a mesh channel</td></tr>
@@ -93,7 +118,7 @@
       </table>
     </div>
     <p class="note"><strong>What is switched on.</strong> Every kind of radio in this table is in MeshFu, but only Meshtastic is switched on to begin with. An administrator switches on the others with one press each, so a kind you do not use costs no memory or processor time. Reticulum's license adds conditions of use, shown before it is switched on and on the <a href="licenses.html#conditions">licenses page</a>.</p>
-    <p class="note"><strong>What has been proven so far.</strong> Meshtastic, MeshCore and Reticulum have been run against real radios. The other rows have been tested only against simulated devices and feeds. This table will say so until that changes.</p>
+    <p class="note"><strong>What has been proven so far.</strong> Meshtastic and MeshCore have been run against real radios, and Reticulum over LoRa in an experimental setup. The other rows have been tested only against simulated devices and feeds. This table will say so until that changes.</p>
     <div class="cols">
       <div><h3>Bridges</h3><p>A private channel on one mesh can be carried to a private channel on another, in one direction or both, with a rate limit. Open channels are never bridged.</p></div>
       <div><h3>Emergency reports</h3><p>MeshFu reads and writes MECP emergency reports. A MAYDAY or URGENT sounds on every open page, opens an incident, and is resent until someone acknowledges it.</p></div>
@@ -125,6 +150,7 @@
       <div><h3>Map layers</h3><p>Tile servers, MBTiles and PMTiles files, GeoTIFF, GeoPackage, shapefiles, GeoJSON, KML and GPX, stacked on one map.</p></div>
       <div><h3>Routes that last</h3><p>Plan a route by trail, road or water, save it, open it again later and change it. A saved route can be followed with guidance or sent to radios as waypoints.</p></div>
       <div><h3>Paper</h3><p>Print the area in view as a topographic map sheet at 1:24,000, 1:50,000 or 1:100,000, with or without a route drawn on it.</p></div>
+      <div><h3>Share and hand over</h3><p>Routes and offline map files can be shared with users and TAK participants, or put on a Provisioner sheet as a download code that works for a day.</p></div>
       <div><h3>Coverage estimates</h3><p>Estimate where a node's signal reaches from the terrain and the node's hardware, and draw it on the map.</p></div>
     </div>
   </div>
@@ -143,6 +169,8 @@
       <div><h3>Three servers, one installer</h3><p>FreeTAKServer, OpenTAKServer or the official TAK Server. The first two are fetched and started for you. The official one is built from the release file you download from tak.gov yourself; MeshFu never asks for your tak.gov account.</p></div>
       <div><h3>Management</h3><p>Users, certificates, onboarding packages, start and stop, health and backups, for a server MeshFu installed or one you already run.</p></div>
       <div><h3>Voice and video</h3><p>A Mumble voice server and a video relay can be started beside the TAK server, each with its joining details ready to hand out.</p></div>
+      <div><h3>Onboarding on paper</h3><p>The Provisioner makes a TAK user for a person and prints their enrollment code beside their mesh channels and team role.</p></div>
+      <div><h3>Load testing</h3><p>The TAK stress test connects pretend devices that report positions and times what comes back, before real people depend on the server.</p></div>
     </div>
     <p class="note"><strong>What has been proven so far.</strong> MeshFu's TAK connection, installer and management have been run against real installs of all three servers. They have not yet been tried with real ATAK, iTAK or WinTAK devices.</p>
   </div>
@@ -183,6 +211,18 @@ docker compose up -d</pre>
       <div><h3>Map data</h3><p>Maps drawn from OpenStreetMap data are © OpenStreetMap contributors, under the Open Database License. MeshFu shows that credit on every map that uses them.</p></div>
       <div><h3>Software it fetches for you</h3><p>The TAK servers, the voice server, the video relay and the route planner's page are not part of MeshFu. Each is downloaded from its makers when you ask for it, under its own terms.</p></div>
       <div><h3>Names</h3><p>Meshtastic® is a registered trademark of Meshtastic LLC. MeshCore, Reticulum, TAK, ATAK and the other names here belong to their owners. MeshFu is an independent project and is not affiliated with or endorsed by any of them.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="family">
+  <div class="wrap">
+    <div class="kicker">Complementary projects</div>
+    <h2>Beyond the browser tab</h2>
+    <p class="lede">Two smaller projects carry MeshFu's idea to places a server and a browser do not reach. Both are experimental.</p>
+    <div class="cards">
+      <a class="cardlink" href="pocket.html"><img src="img/pocket-logo.svg" alt="" width="56" height="56"><span><strong>MeshFu Pocket</strong> <span class="exp">Experimental</span><br>Open firmware that turns a small e-ink reader into an e-book reader and a Meshtastic messenger, paired with a radio by Bluetooth.</span></a>
+      <a class="cardlink" href="radiohead.html"><img src="img/icon.svg" alt="" width="56" height="56"><span><strong>MeshFu Radio head</strong> <span class="exp">v0.5 · experimental</span><br>A Raspberry Pi image that holds the radios where the antennas are, while MeshFu runs on a machine indoors.</span></a>
     </div>
   </div>
 </section>
