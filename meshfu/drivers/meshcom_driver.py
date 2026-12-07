@@ -1,7 +1,11 @@
-"""MeshCom, receive only.
+"""MeshCom: an amateur radio LoRa mesh, through a MeshCom node on the network.
 
-MeshCom is an amateur radio LoRa mesh. MeshFu only listens to it: nothing is ever transmitted, so no license or
-call sign is needed to use this. (Sending would need both, and is not built.)
+Receive only until the radio is given an amateur call sign; a valid one switches sending on (the user enters only a
+call sign whose license they hold). GMRS call signs are refused: MeshCom is an amateur network. MeshFu then hands
+texts to the node, which transmits them: {"type": "msg", "dst": "*" | "<group>" | "<call sign>", "msg": "<text>"},
+at most 150 characters, sent by UDP to the node (its address is learned from the packets it sends us, or given as
+the "node" option; port 1799 unless "node_port" says otherwise). The node sends with its own call sign. Nothing else
+is ever transmitted: no beacons, no position. Not yet tried against a real node.
 
 A MeshCom node passes what it hears to other programs as small JSON messages over UDP ("EXTUDP", port 1799). The
 node is set up to send them to this server's address (on the node: `--extudp on` and `--extudpip <this server>`).
@@ -16,6 +20,7 @@ In "src" the first call sign is the sender and the ones after it are the station
 import json, re, socket, threading, time
 
 from .base import Driver, RadioError
+from .aprs_driver import call_kind
 
 CALL = re.compile(r"^[A-Z0-9]{2,8}(-\d{1,2})?$")
 TAIL = re.compile(r"\{\d{1,4}$")            # a message number some stations add to the end of the text
@@ -69,14 +74,32 @@ def read_json(d, now=None):
     return out
 
 
+MAX_TEXT = 150
+
+
 class MeshComDriver(Driver):
-    protocol, title, mark = "meshcom", "MeshCom (receive only)", "MC"
+    protocol, title, mark = "meshcom", "MeshCom", "MC"
     capabilities = ("receive_only", "channels")
     max_text = 0
 
     def start(self):
         self.port = parse_conn(self.conn)
-        self.me = {"id": "meshcom-listener", "name": "MeshCom listener"}
+        o = self.options or {}
+        self.call = str(o.get("call") or "").strip().upper()
+        kind = call_kind(self.call)
+        if self.call and kind == "gmrs":
+            raise RadioError("MeshCom is an amateur radio network: a GMRS call sign cannot send on it.")
+        if self.call and not kind:
+            raise RadioError("That is not an amateur call sign (such as W1AW or W1AW-7).")
+        self.sending = kind == "ham"
+        self.node = str(o.get("node") or "").strip() or None
+        try:
+            self.node_port = int(o.get("node_port") or 1799)
+        except (TypeError, ValueError):
+            raise RadioError("The node's port must be a number.")
+        if self.sending:
+            self.capabilities, self.max_text = ("channels", "direct"), MAX_TEXT
+        self.me = {"id": self.call, "name": self.call} if self.sending else {"id": "meshcom-listener", "name": "MeshCom listener"}
         self.groups = {0}
         self.set_state("connecting")
         try:
@@ -97,7 +120,7 @@ class MeshComDriver(Driver):
     def _listen(self):
         while self.alive:
             try:
-                data, _ = self.sock.recvfrom(4096)
+                data, sender = self.sock.recvfrom(4096)
             except socket.timeout:
                 continue
             except OSError:
@@ -107,6 +130,10 @@ class MeshComDriver(Driver):
             except ValueError:
                 continue
             if pkt:
+                if not (self.options or {}).get("node"):
+                    self.node = sender[0]                       # the node that feeds us is the one that transmits for us
+                if self.sending and pkt["dst"] != "^all" and pkt["dst"].split("-")[0] == self.call.split("-")[0] and pkt["info"].get("text"):
+                    pkt["facts"].append({"fact": "message", "direction": "rx", "peer": pkt["src"], "from_id": pkt["src"], "from_name": pkt["src"], "text": pkt["info"]["text"]})
                 if pkt.get("channel") is not None and pkt["channel"] not in self.groups:
                     self.groups.add(pkt["channel"])
                     self.emit("channels", None)
@@ -116,5 +143,24 @@ class MeshComDriver(Driver):
         return [{"index": g, "used": True, "name": "All stations (*)" if g == 0 else "Group %d" % g, "primary": g == 0, "private": False, "key_b64": "", "fp": "", "precision": None, "title": ""}
                 for g in sorted(self.groups)]
 
-    def send_text(self, *a, **k):
-        raise RadioError("MeshCom is receive-only in MeshFu. Transmitting on it needs an amateur radio license and call sign.")
+    def send_text(self, text, channel=0, peer=None, reply_to=None, emoji=False):
+        if not self.sending:
+            raise RadioError("This MeshCom radio is receive-only. Give it your amateur call sign to send.")
+        if emoji:
+            raise RadioError("MeshCom does not support reactions.")
+        if peer:
+            dst = str(peer).strip().upper()
+            if not CALL.match(dst):
+                raise RadioError("That is not a MeshCom call sign.")
+        else:
+            dst = "*" if not channel else str(int(channel))
+        text = str(text).replace("\r", " ").replace("\n", " ").strip()
+        if not text or len(text) > MAX_TEXT:
+            raise RadioError("A MeshCom message holds 1 to %d characters." % MAX_TEXT)
+        if not self.node:
+            raise RadioError("The MeshCom node's address is not known yet: nothing has arrived from it. Give its address in the radio's settings.")
+        try:
+            self.sock.sendto(json.dumps({"type": "msg", "dst": dst, "msg": text}, ensure_ascii=False).encode(), (self.node, self.node_port))
+        except OSError as e:
+            raise RadioError("The message could not be handed to the node: %s" % e)
+        return {"packet_id": None, "from_id": self.call, "from_name": self.call, "ack": "sent"}

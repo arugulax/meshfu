@@ -2611,7 +2611,6 @@
  "Building and starting OpenTAKServer {0} (this is the long step: ten minutes or more the first time)": "Construction et démarrage d'OpenTAKServer {0} (c'est l'étape longue : dix minutes ou plus la première fois)",
  "Building the two images (the database image is slow the first time)": "Construction des deux images (l'image de la base de données est lente la première fois)",
  "Building…": "Construction…",
- "Built by the TAK installer from a release file the person obtains from the TAK Product Center themselves.": "Construit par le programme d'installation de TAK à partir d'un fichier de la version que la personne obtient elle-même auprès du TAK Product Center.",
  "Bulletin board": "Tableau d'affichage",
  "Bulletin board. BB LIST | BB READ board | BB POST board words": "Tableau d'affichage. BB LIST | BB READ tableau | BB POST tableau mots",
  "Bulletin boards": "Tableaux d'affichage",
@@ -2661,7 +2660,6 @@
  "Click a free cell.": "Cliquez sur une case libre.",
  "Click a piece, then where it goes. A marked square can be chosen.": "Cliquez sur une pièce, puis sur sa destination. Une case marquée peut être choisie.",
  "Compact message view": "Affichage compact des messages",
- "Conditions of use that come with a part": "Conditions d'utilisation qui accompagnent un composant",
  "Connect MeshFu to it": "Y connecter MeshFu",
  "Connected devices": "Appareils connectés",
  "Connecting to {0} port {1}…": "Connexion à {0}, port {1}…",
@@ -2843,7 +2841,6 @@
  "It needs a build of BRouter-Web in the planner folder of the data folder (planner/site), and a BRouter routing server (MESHFU_ROUTER).": "Il faut une version compilée de BRouter-Web dans le dossier planner du dossier de données (planner/site), et un serveur de calcul d'itinéraires BRouter (MESHFU_ROUTER).",
  "It replaces the password every TAK Server ships with. MeshFu keeps its own sealed copy for making further certificates.": "Il remplace le mot de passe fourni avec tous les TAK Server. MeshFu conserve sa propre copie scellée pour créer d'autres certificats.",
  "It was": "C'était",
- "Its makers' terms, accepted by the person at tak.gov": "Les conditions de ses auteurs, acceptées par la personne sur tak.gov",
  "Its own web page (https)": "Sa propre page web (https)",
  "Its own web page:": "Sa propre page web :",
  "Its stored data is kept; Install makes it again.": "Ses données stockées sont conservées ; Installer le recrée.",
@@ -3568,5 +3565,8 @@
  "· within {0} of {1}, {2}": "· à moins de {0} de {1}, {2}",
  "· you play {0}": "· vous jouez {0}",
  "🌐 APRS internet service": "🌐 Service internet APRS",
- "📻 Radio modem (KISS over TCP)": "📻 Modem radio (KISS sur TCP)"
+ "📻 Radio modem (KISS over TCP)": "📻 Modem radio (KISS sur TCP)",
+ "Conditions of use that come with a module": "Conditions d'utilisation qui accompagnent un module",
+ "Built by the TAK installer from a release file the user obtains from the TAK Product Center.": "Construit par le programme d'installation de TAK à partir d'un fichier de version que l'utilisateur obtient auprès du TAK Product Center.",
+ "Its makers' terms, accepted by the user at tak.gov": "Les conditions de ses auteurs, acceptées par l'utilisateur sur tak.gov"
 }

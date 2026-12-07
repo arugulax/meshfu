@@ -34,7 +34,7 @@ def test_report(client):
                                                                                                                                    "token": "PAGETOKEN123"}}, headers=H).json()
     assert r["issues"].startswith("https://") and r["bytes"] > 300
     z = zipfile.ZipFile(io.BytesIO(client.get("/api/bugs/%s.zip" % r["id"], headers=H).content))
-    assert set(z.namelist()) == {"README.txt", "report.txt", "page.json", "snapshot.json", "log.txt"}
+    assert set(z.namelist()) == {"README.txt", "issue.md", "report.txt", "page.json", "snapshot.json", "log.txt"}
     everything = "".join(z.read(n).decode() for n in z.namelist())
     assert "SECRETTOKEN99" not in everything and "192.168.7.7" not in everything and "PAGETOKEN123" not in everything and "tok" not in json.loads(z.read("snapshot.json")).get("settings", {}).values()
     assert "The map stayed blank" in z.read("report.txt").decode() and "driver said" in z.read("log.txt").decode() and "x is undefined" in z.read("page.json").decode()
@@ -64,3 +64,21 @@ def test_a_person_sees_only_their_own(client):
         assert v.delete("/api/bugs/%s" % theirs["id"]).status_code == 403
     assert len(client.get("/api/bugs", headers=H).json()["reports"]) == 2
     assert any(a["title"] == "Bug report filed" for a in client.get("/api/upkeep/alerts", headers=H).json())
+
+
+def test_report_as_a_github_issue(client):
+    client.app.state.upkeep.note("warning", "driver said password=HIDDENPASS1 at 10.9.8.7", "test")
+    r = client.post("/api/bugs", json={"what": "Chat stops scrolling after 200 messages", "steps": "Opened a busy channel",
+                                       "page": {"build": "b2", "browser": "TestBrowser/1", "screen": "inbox", "trouble": [{"t": 1, "kind": "error", "text": "list is null"}]}}, headers=H).json()
+    doc = client.get("/api/bugs/%s/issue" % r["id"], headers=H).json()
+    md = doc["markdown"]
+    assert doc["title"] == "Bug: Chat stops scrolling after 200 messages" and doc["url"].endswith("?title=Bug%3A%20Chat%20stops%20scrolling%20after%20200%20messages")
+    for part in ("### What went wrong", "Chat stops scrolling", "### What I did before it", "### Environment", "| Browser | TestBrowser/1 |", "| Screen open | inbox |",
+                 "### Errors the page ran into", "list is null", "<details><summary>Server log", "driver said", "</details>"):
+        assert part in md, part
+    assert "HIDDENPASS1" not in md and "10.9.8.7" not in md and len(md) < 65536
+    f = client.get("/api/bugs/%s.md" % r["id"], headers=H)
+    assert f.status_code == 200 and f.text == md and "attachment" in f.headers["content-disposition"]
+    assert client.get("/api/bugs/20000101-000000-abcdef/issue", headers=H).status_code == 404
+    from meshfu.services.bugs import _block
+    assert _block("a ``` b").startswith("````") and _block("plain").startswith("```text")      # text holding a fence cannot break out

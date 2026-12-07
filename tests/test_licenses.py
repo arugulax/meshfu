@@ -19,7 +19,7 @@ def test_licenses_and_notices(tmp_path):
         text = c.get("/api/upkeep/licenses.txt", headers=H).text
         assert "GNU GENERAL PUBLIC LICENSE" in text and "Version 3, 29 June 2007" in text                  # MeshFu's own license, in full
         assert "MapLibre contributors" in text and "Apache License" in text                                # the page's parts with their texts
-        assert "Conditions of use that come with a part" in text and "© OpenStreetMap contributors" in text
+        assert "Conditions of use that come with a module" in text and "© OpenStreetMap contributors" in text
         assert c.get("/api/upkeep/licenses").status_code == 401
 
 

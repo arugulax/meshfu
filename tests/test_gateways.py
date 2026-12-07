@@ -108,22 +108,37 @@ def test_aprs_is_listens_without_a_call_sign():
         d.stop()
 
 
-def test_aprs_a_call_sign_alone_does_not_transmit():
+def test_aprs_call_sign_rules_and_passcode():
+    import meshfu.drivers.aprs_driver as A
+    for c in ("W1AW", "W1AW-5", "KC1ABC", "2E0ABC", "VK2ABC-15"):
+        assert A.call_kind(c) == "ham", c
+    for c in ("WRXX123", "KAB1234"):
+        assert A.call_kind(c) == "gmrs", c
+    for c in ("", "N0CALL", "N0CALL-9", "W1AW-16", "ABCDEFG", "1234", "W1", "WA1ABCD"):
+        assert A.call_kind(c) == "", c                                    # placeholders and malformed signs never send
+    assert A.is_passcode("N0CALL") == "13023" and A.is_passcode("W1AW-5") == A.is_passcode("W1AW")      # the published APRS-IS formula
+    assert A.gmrs_address("WRXX123") == "WRXX12-3"
+    with pytest.raises(RadioError):
+        AprsDriver("aprs:is:127.0.0.1:1", lambda *a: None, {"call": "not-a-call"}).start()
+
+
+def test_aprs_a_call_sign_switches_sending_on_with_its_own_passcode():
     srv, events = FakeIs(), []
-    d = AprsDriver("aprs:is:127.0.0.1:%d" % srv.port, lambda ev, data=None: events.append((ev, data)), {"call": "W1AW-5", "passcode": "12345", "transmit": True})
+    d = AprsDriver("aprs:is:127.0.0.1:%d" % srv.port, lambda ev, data=None: events.append((ev, data)), {"call": "w1aw-5"})
     d.start()
     try:
-        assert wait(lambda: srv.got and d.state == "connected") and "receive_only" in d.capabilities          # no statement of holding a license: listening only
-        with pytest.raises(RadioError):
-            d.send_text("hi", peer="N0CALL-7")
-        assert len(srv.got) == 1
+        assert wait(lambda: srv.got and d.state == "connected")
+        assert srv.got[0].startswith("user W1AW-5 pass %s vers MeshFu" % __import__("meshfu.drivers.aprs_driver", fromlist=["x"]).is_passcode("W1AW"))
+        assert "direct" in d.capabilities and "receive_only" not in d.capabilities
+        d.send_text("hi", peer="N0CALL-7")
+        assert wait(lambda: len(srv.got) == 2)
     finally:
         d.stop()
 
 
 def test_aprs_is_messages_with_a_call_sign():
     srv, events = FakeIs(), []
-    d = AprsDriver("aprs:is:127.0.0.1:%d" % srv.port, lambda ev, data=None: events.append((ev, data)), {"call": "w1aw-5", "passcode": "12345", "transmit": True, "licensed": True})
+    d = AprsDriver("aprs:is:127.0.0.1:%d" % srv.port, lambda ev, data=None: events.append((ev, data)), {"call": "w1aw-5", "passcode": "12345"})            # a passcode given by hand is used
     d.start()
     try:
         assert wait(lambda: srv.got and d.state == "connected")
@@ -165,37 +180,33 @@ class FakeKiss:
             self.lines += [ax25_to_line(f) for f in kiss_frames(buf)]
 
 
-def test_gmrs_is_its_own_step_and_only_on_a_radio_modem():
+def test_gmrs_call_sign_sends_only_on_a_radio_modem():
     import meshfu.drivers.aprs_driver as A
-    gm = {"call": "wrxx123", "station": "base1", "licensed": True, "transmit": True}
     with pytest.raises(RadioError):                                        # never on the internet service
-        AprsDriver("aprs:is:127.0.0.1:1", lambda *a: None, {"gmrs": gm}).start()
-    with pytest.raises(RadioError):                                        # not together with the amateur step
-        AprsDriver("aprs:kiss:127.0.0.1:1", lambda *a: None, {"call": "W1AW", "licensed": True, "transmit": True, "gmrs": gm}).start()
-    with pytest.raises(RadioError):                                        # an amateur call sign is not a GMRS one
-        AprsDriver("aprs:kiss:127.0.0.1:1", lambda *a: None, {"gmrs": dict(gm, call="W1AW")}).start()
+        AprsDriver("aprs:is:127.0.0.1:1", lambda *a: None, {"call": "wrxx123"}).start()
+    gm = {"call": "wrxx123", "station": "base1", "licensed": True, "transmit": True}
     modem = FakeKiss()
-    d = AprsDriver("aprs:kiss:127.0.0.1:%d" % modem.port, lambda *a: None, {"gmrs": dict(gm, licensed=False)})
+    d = AprsDriver("aprs:kiss:127.0.0.1:%d" % modem.port, lambda *a: None, {"gmrs": gm})      # settings saved before 0.9 still work
     d.start()
     try:
-        assert wait(lambda: d.state == "connected") and "receive_only" in d.capabilities      # a call sign without the license statement: listening only
+        assert wait(lambda: d.state == "connected") and d.me["id"] == "WRXX12-3"
     finally:
         d.stop()
     modem = FakeKiss()
-    d = AprsDriver("aprs:kiss:127.0.0.1:%d" % modem.port, lambda *a: None, {"gmrs": gm})
+    d = AprsDriver("aprs:kiss:127.0.0.1:%d" % modem.port, lambda *a: None, {"call": "wrxx123"})
     d.start()
     try:
-        assert wait(lambda: d.state == "connected") and d.capabilities == ("channels", "direct") and d.me["id"] == "BASE1"
+        assert wait(lambda: d.state == "connected") and d.capabilities == ("channels", "direct") and d.me["id"] == "WRXX12-3"
         d.send_text("at the gate", peer="CAMP2")
         assert wait(lambda: modem.lines)
-        assert modem.lines[0] == "BASE1>APZMFU,WIDE1-1,WIDE2-1::CAMP2    :at the gate de WRXX123"        # the call sign in every text, no number to acknowledge
+        assert modem.lines[0] == "WRXX12-3>APZMFU,WIDE1-1,WIDE2-1::CAMP2    :at the gate de WRXX123"        # the call sign in every text, no number to acknowledge
         with pytest.raises(RadioError) as e:
             d.send_text("again", peer="CAMP2")                              # not twice within thirty seconds
         assert "30 seconds" in str(e.value)
         with pytest.raises(RadioError):
             d.send_text("x" * (A.GMRS_TEXT + 1), peer="CAMP2")
         d._last_tx = 0
-        d._heard("CAMP2>APRS::BASE1    :copy{7")
+        d._heard("CAMP2>APRS::WRXX12-3:copy{7")
         time.sleep(0.3)
         assert len(modem.lines) == 1                                        # nothing is sent back unasked
     finally:
@@ -372,7 +383,7 @@ def test_aprs_through_the_server(tmp_path):
     srv = FakeIs()
     with TestClient(create_app(Config(data_dir=str(tmp_path), demo=True, token="tok"))) as c:
         c.post("/api/kinds/aprs", json={}, headers=H)
-        r = c.post("/api/radios", json={"protocol": "aprs", "conn": "aprs:is:127.0.0.1:%d" % srv.port, "options": {"call": "W1AW-5", "passcode": "12345", "transmit": True, "licensed": True}}, headers=H).json()
+        r = c.post("/api/radios", json={"protocol": "aprs", "conn": "aprs:is:127.0.0.1:%d" % srv.port, "options": {"call": "W1AW-5", "passcode": "12345"}}, headers=H).json()
         assert r["id"] == "ap1"
         assert wait(lambda: (c.get("/api/radios", headers=H).json()[0]["status"] or {}).get("state") == "connected", 10)
         assert "direct" in c.get("/api/radios", headers=H).json()[0]["about"]["capabilities"]

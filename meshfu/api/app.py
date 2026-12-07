@@ -43,7 +43,7 @@ from ..services.maps import Maps, MapsError, gpx, kml, tak_package
 
 COOKIE = "mm_session"
 API_LEVEL = 3
-PROTOCOLS = {"meshtastic": "Meshtastic", "meshcore": "MeshCore", "meshtastic-mqtt": "Meshtastic over MQTT", "reticulum": "Reticulum (LoRa only for now)", "meshcom": "MeshCom (receive only)", "lora-sdr": "LoRa by SDR (receive only)", "aprs": "APRS", "sms": "SMS (cellular modem)", "iridium": "Iridium satellite", "adsb": "Aircraft (ADS-B)", "ais": "Ships (AIS)", "demo": "Demo"}
+PROTOCOLS = {"meshtastic": "Meshtastic", "meshcore": "MeshCore", "meshtastic-mqtt": "Meshtastic over MQTT", "reticulum": "Reticulum (LoRa only for now)", "meshcom": "MeshCom", "lora-sdr": "LoRa by SDR (receive only)", "aprs": "APRS", "sms": "SMS (cellular modem)", "iridium": "Iridium satellite", "adsb": "Aircraft (ADS-B)", "ais": "Ships (AIS)", "demo": "Demo"}
 
 
 def create_app(cfg, host_options=None):
@@ -1573,6 +1573,20 @@ def create_app(cfg, host_options=None):
         if not path:
             raise HTTPException(404, "No such report.")
         return FileResponse(path, media_type="application/zip", filename="meshfu-bug-%s.zip" % rid)
+
+    @app.get("/api/bugs/{rid}/issue")
+    def bug_issue(rid: str, who=viewer):
+        doc = bugs.issue(rid, None if who["role"] == "admin" else who["name"])
+        if not doc:
+            raise HTTPException(404, "No such report, or it was made before reports had a GitHub document.")
+        return doc
+
+    @app.get("/api/bugs/{rid}.md")
+    def bug_issue_file(rid: str, who=viewer):
+        doc = bugs.issue(rid, None if who["role"] == "admin" else who["name"])
+        if not doc:
+            raise HTTPException(404, "No such report.")
+        return Response(doc["markdown"], media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="meshfu-bug-%s.md"' % rid})
 
     @app.delete("/api/bugs/{rid}")
     def bug_remove(rid: str, who=admin):

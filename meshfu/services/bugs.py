@@ -3,13 +3,15 @@
 Anyone signed in can file a report. It is kept in the data folder (bugs/) for the administrator, who downloads it and
 sends it to whoever is helping, for example as an attachment to an issue. MeshFu itself sends it nowhere.
 
-A report is a zip of: report.txt (the person's words), page.json (what the page knew: its build, the browser, the
+A report is a zip of: issue.md (the whole report as one Markdown document, laid out to paste into a GitHub
+issue), report.txt (the person's words), page.json (what the page knew: its build, the browser, the
 screen open, errors the page ran into), snapshot.json (versions, radio states, row counts, settings) and log.txt (the
 server log held in memory). Before anything is written, text is scrubbed of what looks like a key, a password, a
 token, a channel link or a position, and, unless asked otherwise, of network addresses. Scrubbing is by pattern and
 can miss things: the file says so, and it is meant to be read before it is sent on.
 """
 import io, json, os, re, secrets, time, zipfile
+from urllib.parse import quote
 
 KEEP, MAX_TEXT, MAX_PAGE = 30, 6000, 40000
 ISSUES = "https://github.com/arugulax/meshfu/issues/new"
@@ -28,6 +30,54 @@ _ADDRESSES = [(re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[address]"), (re.com
 
 class BugError(Exception):
     pass
+
+
+ISSUE_MAX = 60000                                   # GitHub refuses an issue body over 65,536 characters
+
+
+def _block(text, lang="text"):
+    """A fenced block that text containing ``` cannot break out of."""
+    fence = "````" if "```" in text else "```"
+    return "%s%s\n%s\n%s" % (fence, lang, text.rstrip("\n"), fence)
+
+
+def _cell(v):
+    return str(v if v not in (None, "") else "unknown").replace("|", "\\|").replace("\n", " ")[:300]
+
+
+def issue_markdown(rid, about, parts, page, snap, log, addresses_hidden):
+    """The report as one GitHub issue: (title, Markdown body). Everything passed in is already scrubbed."""
+    what = parts[0][1]
+    title = "Bug: " + (" ".join(what.split())[:80] or "report %s" % rid)
+    radios = snap.get("radios") or []
+    env = [("MeshFu", about.get("version")), ("Page build", page.get("build") or about.get("build")), ("System", about.get("system")),
+           ("Python", about.get("python")), ("Browser", page.get("browser")), ("Window", page.get("window")),
+           ("Screen open", page.get("screen")), ("Language", page.get("language") or "en"), ("Gone dark", "yes" if snap.get("dark") else "no"),
+           ("Radios", "; ".join("%s %s (%s, %s nodes, restarted %s times)" % (r.get("id"), r.get("protocol"), r.get("state") or "stopped", r.get("nodes"), r.get("restarts"))
+                                for r in radios) or "none"),
+           ("Plugins on", ", ".join(snap.get("plugins") or []) or "none")]
+    out = ["<!-- Made by MeshFu's Report a bug, report %s. Read it before posting: secrets are removed by pattern, which can miss things. -->" % rid, ""]
+    for head, text in parts:
+        out += ["### " + head, "", text or "_(nothing written)_", ""]
+    out += ["### Environment", "", "| | |", "|---|---|"] + ["| %s | %s |" % (k, _cell(v)) for k, v in env] + [""]
+    trouble = [t for t in (page.get("trouble") or []) if isinstance(t, dict)][-15:]
+    if trouble:
+        out += ["### Errors the page ran into", "", _block("\n".join("%s %s: %s" % (time.strftime("%H:%M:%S", time.localtime(t.get("t") or 0)), t.get("kind"), t.get("text")) for t in trouble)), ""]
+    errs = [r for r in radios if r.get("error")]
+    if errs:
+        out += ["### Radio errors", "", _block("\n".join("%s: %s" % (r.get("id"), r.get("error")) for r in errs)), ""]
+    head = "\n".join(out)
+    tail = ["", "---", "_Text that looked like a key, password, token, channel link or position was replaced%s. The full log and snapshot are in the report's zip file (meshfu-bug-%s.zip), which can be attached here._"
+            % (", and so were network addresses" if addresses_hidden else "; network addresses were left in", rid)]
+    snap_text = json.dumps({k: snap.get(k) for k in ("about", "radios", "rows", "dark", "plugins")}, indent=1, default=str)[:8000]
+    room = ISSUE_MAX - len(head) - len(snap_text) - 600
+    lines = log.rstrip("\n").split("\n")[-200:]
+    while lines and sum(len(x) + 1 for x in lines) > room:
+        lines = lines[len(lines) // 4 + 1:]
+    body = head + "\n".join([
+        "<details><summary>Server log (last %d lines)</summary>" % len(lines), "", _block("\n".join(lines)), "", "</details>", "",
+        "<details><summary>Snapshot: versions, radio states, row counts</summary>", "", _block(snap_text, "json"), "", "</details>"] + tail) + "\n"
+    return title, body[:ISSUE_MAX]
 
 
 def scrub(text, addresses=True):
@@ -87,31 +137,46 @@ class Bugs:
         text += "".join("## %s\n%s\n\n" % (h, scrub(t, hide) or "(nothing written)") for h, t in parts)
         snap = scrub_all(self.upkeep.snapshot(about), hide)
         snap.pop("log", None)                               # the log is its own file
+        log = scrub(self.upkeep.log_text(), hide)
+        title, issue = issue_markdown(rid, about, [(h, scrub(t, hide)) for h, t in parts], scrub_all(page, hide), snap, log, hide)
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr("README.txt", "MeshFu bug report %s.\n\nreport.txt     what the person wrote\npage.json      what the page knew: build, browser, screen, errors it ran into\n"
+            z.writestr("README.txt", "MeshFu bug report %s.\n\nissue.md       the report as one document, ready to paste into a GitHub issue\nreport.txt     what the person wrote\npage.json      what the page knew: build, browser, screen, errors it ran into\n"
                        "snapshot.json  versions, radio states, row counts, settings\nlog.txt        the server log held in memory (it starts again at every restart)\n"
                        "log-file.txt   the end of the log kept on disk, when that is switched on\n\n"
                        "Before this was written, text that looked like a key, password, token, channel link or position was replaced%s.\n"
                        "That is done by pattern and can miss things. The log and the report can name radios, nodes and people.\nREAD IT BEFORE YOU SEND IT ON.\n" % (
                            rid, ", and so were network addresses" if hide else "; network addresses were left in, as asked"))
+            z.writestr("issue.md", issue)
             z.writestr("report.txt", text)
             z.writestr("page.json", json.dumps(scrub_all(page, hide), indent=1, default=str))
             z.writestr("snapshot.json", json.dumps(snap, indent=1, default=str))
-            z.writestr("log.txt", scrub(self.upkeep.log_text(), hide))
+            z.writestr("log.txt", log)
             kept = self._file_log()
             if kept:                                        # the log from before the last restart, when it is kept in a file
                 z.writestr("log-file.txt", scrub(kept, hide))
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         with open(os.open(os.path.join(self.dir, rid + ".zip"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
             fh.write(buf.getvalue())
-        row = {"id": rid, "t": now, "by": who["name"], "role": who["role"], "title": " ".join(what.split())[:90], "bytes": len(buf.getvalue())}
+        row = {"id": rid, "t": now, "by": who["name"], "role": who["role"], "title": " ".join(what.split())[:90], "bytes": len(buf.getvalue()), "issue_title": title}
         rows = [row] + self._index()
         for old in rows[KEEP:]:
             self._unlink(old["id"])
         self._save(rows[:KEEP])
         self.upkeep.note("info", "bug report %s filed" % rid, "bugs")
         return row
+
+    def issue(self, rid, name=None):
+        """The GitHub issue document of a report: {title, markdown, url}, or None."""
+        path = self.path(rid, name)
+        if not path:
+            return None
+        with zipfile.ZipFile(path) as z:
+            if "issue.md" not in z.namelist():
+                return None                                 # a report made before the document existed
+            body = z.read("issue.md").decode()
+        title = next((r.get("issue_title") for r in self._index() if r["id"] == rid), None) or "Bug report %s" % rid
+        return {"title": title, "markdown": body, "url": ISSUES + "?title=" + quote(title)}
 
     def _file_log(self, most=400000):
         """The end of the log kept on disk (Settings, Server), or "" when none is kept."""

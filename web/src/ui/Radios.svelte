@@ -26,8 +26,8 @@
     reticulum: 'Reticulum over LoRa only, for now: MeshFu reaches a Reticulum node of yours that has a LoRa radio (rnsd, a radio head) over the network. Direct conversations only. Full Reticulum support, including other kinds of links, is planned.',
     demo: 'A simulated radio with a few nodes, for trying things out.',
     'lora-sdr': 'Meshtastic heard with a software-defined radio and a LoRa decoder. Hears every packet in range on its frequency. Receive only.',
-    meshcom: 'A MeshCom node that passes what it hears to this server over UDP. Receive only: nothing is transmitted, so no license is needed.',
-    aprs: 'Amateur radio positions and messages, from the APRS internet service or from a radio modem (Direwolf). Receive only unless you hold an amateur license and give your call sign.',
+    meshcom: 'A MeshCom node that passes what it hears to this server over UDP. Receive only until you give your amateur call sign.',
+    aprs: 'Amateur radio positions and messages, from the APRS internet service or from a radio modem (Direwolf). Receive only until you give your call sign.',
     sms: 'Text messages through a cellular modem in this server. Each phone number becomes a conversation.',
     iridium: 'Short texts by satellite through a RockBLOCK or similar modem. Works anywhere with open sky; every exchange uses a credit.',
     adsb: 'Aircraft from an ADS-B decoder (dump1090, readsb or tar1090) on this server or another one. Receive only.',
@@ -48,7 +48,14 @@
   let mqChan = $state<Record<string, boolean>>({ LongFast: true }), lib = $state<any[]>([]), mqLib = $state<Record<number, boolean>>({})
   function pickBroker(id: string) { broker = id; const b = BROKERS[id]; mq.host = b.host; mq.tls = b.tls; mq.user = b.user; mq.password = b.password; mq.port = '' }
   let sdrKind = $state('udp')
-  let gw = $state({ kind: 'is', call: '', passcode: '', filter: '', transmit: false, licensed: false, gcall: '', gstation: '', glicensed: false, gtransmit: false, modem: '', allow: '', del: false, group: false, checkMin: '0' })      // APRS, SMS and satellite choices
+  let gw = $state({ kind: 'is', call: '', node: '', passcode: '', filter: '', modem: '', allow: '', del: false, group: false, checkMin: '0' })      // APRS, SMS and satellite choices
+  // the same call-sign rules as the server (aprs_driver.call_kind): a valid call sign switches APRS sending on
+  const callKind = $derived.by(() => {
+    const c = gw.call.trim().toUpperCase()
+    if (!c || ['N0CALL', 'NOCALL', 'MYCALL'].includes(c.split('-')[0])) return ''
+    if (/^(?:[A-Z]{4}\d{3}|[A-Z]{3}\d{4})$/.test(c)) return 'gmrs'
+    return /^(?=[A-Z0-9]{3,6}(?:-|$))[A-Z0-9]{1,3}\d[A-Z0-9]{0,2}[A-Z](?:-(?:1[0-5]|[0-9]))?$/.test(c) ? 'ham' : ''
+  })
   $effect(() => { if ((protocol === 'meshtastic-mqtt' || protocol === 'lora-sdr') && admin) attempt(async () => { lib = await api('/api/library') }) })
   // aircraft and ships: where the decoder's output is read from
   const FEEDS: Record<string, [string, string, string][]> = {
@@ -89,8 +96,8 @@
       const names = [...PRESETS.filter((n) => mqChan[n]), ...mq.other.split(',').map((n) => n.trim()).filter(Boolean)]
       options = { channels: [...names.map((name) => ({ name, key_b64: 'AQ==' })), ...lib.filter((l) => mqLib[l.id]).map((l) => ({ lib_id: l.id, name: l.name.slice(0, 11) }))] }
     }
-    if (protocol === 'aprs') options = { call: gw.call.trim() || undefined, passcode: gw.passcode.trim() || undefined, filter: gw.filter.trim() || undefined, transmit: gw.transmit && gw.licensed && !!gw.call.trim(), licensed: gw.licensed,
-      gmrs: gw.kind === 'kiss' && gw.gcall.trim() ? { call: gw.gcall.trim(), station: gw.gstation.trim(), licensed: gw.glicensed, transmit: gw.gtransmit && gw.glicensed } : undefined }
+    if (protocol === 'aprs') options = { call: gw.call.trim() || undefined, passcode: (gw.kind === 'is' && gw.passcode.trim()) || undefined, filter: gw.filter.trim() || undefined }
+    if (protocol === 'meshcom') options = { call: gw.call.trim() || undefined, node: gw.node.trim() || undefined }
     if (protocol === 'sms') options = { allow: gw.allow.split(/[,\n]+/).map((n) => n.trim()).filter(Boolean), delete_read: gw.del, group: gw.group }
     if (protocol === 'iridium') options = { check_min: Number(gw.checkMin) || 0 }
     if (protocol === 'meshtastic-mqtt') {
@@ -222,21 +229,15 @@
           <label for="gf">What to receive (the server's filter)</label><input id="gf" bind:value={gw.filter} placeholder="r/LATITUDE/LONGITUDE/KILOMETERS, or p/CALLSIGN-PREFIX" translate="no" />
           <p class="small soft">The internet service sends only what a filter asks for. <code>r/46.5/7.9/100</code> is everything within 100 km of that point; <code>p/HB9</code> is stations whose call sign starts with HB9. The filter is sent to the APRS server, so an area filter tells that server which area you are interested in. Without a filter only messages addressed to your call sign arrive.</p>
         {:else}<p class="small soft">Direwolf and most hardware modems offer KISS over TCP on port 8001. MeshFu shows everything the radio hears.</p>{/if}
-        <span class="lbl">3. Sending as a licensed amateur (optional)</span>
-        <div class="row"><div class="grow"><label for="gc">Your call sign</label><input id="gc" bind:value={gw.call} placeholder="Leave empty to listen only" translate="no" /></div>
-          {#if gw.kind === 'is'}<div style="width:10em"><label for="gs">APRS-IS passcode</label><input id="gs" bind:value={gw.passcode} inputmode="numeric" placeholder="none" /></div>{/if}</div>
-        <label class="tick"><input type="checkbox" bind:checked={gw.licensed} disabled={!gw.call.trim()} /> I hold an amateur radio license that covers this call sign and this use</label>
-        <label class="tick"><input type="checkbox" bind:checked={gw.transmit} disabled={!gw.call.trim() || !gw.licensed} /> Allow sending messages from this call sign</label>
-        <p class="small soft">Transmitting on APRS needs an amateur radio license. A call sign by itself switches nothing on: without your statement that you hold a license and the sending box, nothing is ever transmitted. With it on, MeshFu sends only messages you write to one station and the acknowledgements APRS expects: no beacons and no position.</p>
-        {#if gw.kind === 'kiss'}
-          <span class="lbl">4. Sending on GMRS (optional, a separate step)</span>
-          <p class="small soft">For a modem whose radio is on GMRS channels. This is not the amateur step above and cannot be on together with it. It is not offered for the APRS internet service, which is an amateur radio network.</p>
-          <div class="row"><div class="grow"><label for="gg">Your GMRS call sign</label><input id="gg" bind:value={gw.gcall} placeholder="WRXX123" translate="no" /></div>
-            <div style="width:12em"><label for="gn">Station name (up to 6)</label><input id="gn" bind:value={gw.gstation} maxlength="6" placeholder="BASE1" translate="no" /></div></div>
-          <label class="tick"><input type="checkbox" bind:checked={gw.glicensed} disabled={!gw.gcall.trim()} /> I hold a GMRS license with this call sign, and this modem's radio is set to GMRS channels</label>
-          <label class="tick"><input type="checkbox" bind:checked={gw.gtransmit} disabled={!gw.gcall.trim() || !gw.glicensed || !gw.gstation.trim() || (gw.transmit && gw.licensed)} /> Allow sending on GMRS</label>
-          <p class="small soft">A GMRS call sign is too long for the address of a packet, so the station name stands there and every text ends with "de" and your call sign. On GMRS MeshFu keeps texts to 40 characters, sends at most one every 30 seconds, and never answers automatically. The FCC's GMRS rules also limit which radios, channels and power may carry data (47 CFR Part 95, Subpart E): MeshFu cannot see or set those, so keeping to them is yours.</p>
-        {/if}
+        <span class="lbl">3. Your call sign (optional)</span>
+        <div class="row"><div class="grow"><label for="gc">Call sign</label><input id="gc" bind:value={gw.call} placeholder="Leave empty to listen only" translate="no" /></div>
+          {#if gw.kind === 'is' && callKind === 'ham'}<div style="width:12em"><label for="gs">APRS-IS passcode</label><input id="gs" bind:value={gw.passcode} inputmode="numeric" placeholder="worked out for you" /></div>{/if}</div>
+        {#if !gw.call.trim()}<p class="small soft">Without a call sign MeshFu only listens.</p>
+        {:else if callKind === 'ham'}<p class="small">Amateur call sign: sending is on. MeshFu sends only the messages you write to one station, and the acknowledgements APRS expects: no beacons and no position.</p>
+        {:else if callKind === 'gmrs' && gw.kind === 'kiss'}<p class="small">GMRS call sign: sending is on, as {gw.call.trim().toUpperCase().slice(0, 6)}-{gw.call.trim().toUpperCase()[6]}. Every text ends with "de" and your call sign, is at most 40 characters and goes out at most once every 30 seconds. The FCC's GMRS rules also limit which radios, channels and power may carry data (47 CFR Part 95, Subpart E): MeshFu cannot see or set those, so keeping to them is yours.</p>
+        {:else if callKind === 'gmrs'}<p class="small bad">A GMRS call sign works only with a radio modem. The APRS internet service is an amateur radio network.</p>
+        {:else}<p class="small bad">That is not an amateur call sign (such as W1AW or W1AW-7) or a GMRS call sign (such as WRXX123).</p>{/if}
+        <p class="small soft">Entering a call sign switches sending on. Enter only a call sign whose license you hold.</p>
       {:else if protocol === 'sms'}
         <span class="lbl">2. Modem</span>
         <label for="gm">Modem number (empty for the first modem found)</label><input id="gm" bind:value={gw.modem} inputmode="numeric" placeholder="first modem" style="max-width:10em" />
@@ -255,7 +256,15 @@
       {:else if protocol === 'meshcom'}
         <span class="lbl">2. Source</span>
         <label for="ap">UDP port to listen on</label><input id="ap" bind:value={tcpPort} inputmode="numeric" placeholder="1799" style="max-width:10em" />
-        <p class="small soft">On the MeshCom node, turn on its UDP output and point it at this server: <code>--extudp on</code> and <code>--extudpip</code> followed by this server's address. MeshFu only listens. Transmitting on MeshCom needs an amateur radio license and call sign, and is not available here.</p>
+        <p class="small soft">On the MeshCom node, turn on its UDP output and point it at this server: <code>--extudp on</code> and <code>--extudpip</code> followed by this server's address.</p>
+        <span class="lbl">3. Your call sign (optional)</span>
+        <div class="row"><div class="grow"><label for="mcc">Amateur call sign</label><input id="mcc" bind:value={gw.call} placeholder="Leave empty to listen only" translate="no" /></div>
+          <div style="width:14em"><label for="mcn">Node's address</label><input id="mcn" bind:value={gw.node} placeholder="learned from the node" translate="no" /></div></div>
+        {#if !gw.call.trim()}<p class="small soft">Without a call sign MeshFu only listens.</p>
+        {:else if callKind === 'ham'}<p class="small">Amateur call sign: sending is on. MeshFu hands the texts you write to the node, which transmits them (up to 150 characters): to everyone, to a group, or to one station. No beacons and no position.</p>
+        {:else if callKind === 'gmrs'}<p class="small bad">MeshCom is an amateur radio network: a GMRS call sign cannot send on it.</p>
+        {:else}<p class="small bad">That is not an amateur call sign (such as W1AW or W1AW-7).</p>{/if}
+        <p class="small soft">Entering a call sign switches sending on. Enter only a call sign whose license you hold.</p>
       {:else if protocol === 'adsb' || protocol === 'ais'}
         <span class="lbl">2. Source</span>
         <select bind:value={feed} aria-label="Source">{#each FEEDS[protocol] as [id, title]}<option value={id}>{title}</option>{/each}</select>

@@ -113,3 +113,35 @@ def test_meshcom_messages_and_listening():
     with pytest.raises(RadioError):
         d.send_text("x")
     d.stop()
+
+
+def test_meshcom_a_call_sign_switches_sending_on():
+    from meshfu.drivers import meshcom_driver as M
+    with pytest.raises(RadioError):
+        M.MeshComDriver("meshcom:udp:1", lambda *a: None, {"call": "WRXX123"}).start()          # GMRS: not on an amateur network
+    with pytest.raises(RadioError):
+        M.MeshComDriver("meshcom:udp:1", lambda *a: None, {"call": "nonsense!"}).start()
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    node = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); node.bind(("127.0.0.1", 0)); node.settimeout(5)
+    events = []
+    d = M.MeshComDriver("meshcom:udp:%d" % port, lambda ev, data=None: events.append((ev, data)), {"call": "w1aw-7", "node_port": node.getsockname()[1]})
+    d.start()
+    try:
+        assert "direct" in d.capabilities and d.me["id"] == "W1AW-7"
+        with pytest.raises(RadioError):
+            d.send_text("before the node has spoken")                       # its address is not known yet
+        node.sendto(json.dumps({"type": "msg", "src": "AB1CDE-7", "dst": "W1AW-7", "msg": "for you"}).encode(), ("127.0.0.1", port))
+        end = time.time() + 5
+        while time.time() < end and not facts(events, "message"):
+            time.sleep(0.05)
+        assert facts(events, "message")[0]["peer"] == "AB1CDE-7"             # addressed to us: a direct conversation
+        d.send_text("hello all")
+        d.send_text("for the group", channel=20)
+        d.send_text("back to you", peer="ab1cde-7")
+        got = [json.loads(node.recv(2048)) for _ in range(3)]
+        assert got == [{"type": "msg", "dst": "*", "msg": "hello all"}, {"type": "msg", "dst": "20", "msg": "for the group"},
+                       {"type": "msg", "dst": "AB1CDE-7", "msg": "back to you"}]
+        with pytest.raises(RadioError):
+            d.send_text("x" * 151)
+    finally:
+        d.stop(); node.close()

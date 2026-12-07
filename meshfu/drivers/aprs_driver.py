@@ -7,17 +7,19 @@ Two sources:
   aprs:kiss:HOST:PORT    a KISS modem over TCP, which is what Direwolf and most hardware modems offer (port 8001):
                          everything the radio hears.
 
-Receive only unless sending is switched on, which takes one of two separate steps:
-  amateur   an amateur call sign, the person's statement that they hold an amateur license, and the sending switch
-            (and, on the internet service, a passcode);
-  GMRS      only on a radio modem, never on the internet service (which is an amateur network): a GMRS call sign, a
-            station name of up to six letters and digits to stand in the address, the person's statement that they
-            hold a GMRS license and that the modem's radio is on GMRS channels, and the GMRS sending switch. Every
-            text then ends with "de <call sign>", is short, is sent no more often than once in thirty seconds, and
-            nothing is acknowledged automatically. MeshFu cannot see or set the radio's frequency or power: keeping
-            those within the GMRS rules is the license holder's part.
-The two steps cannot both be on for one radio. With sending on, messages go to one station (a direct conversation) and are acknowledged as APRS
-does; nothing else is ever transmitted: no beacons, no position.
+Receive only until the radio is given a call sign; a valid one switches sending on. The user enters only a call
+sign whose license they hold. Which kind it is decides the rest:
+  amateur   (W1AW, VK2ABC-7) on either source. On the internet service the passcode is computed from the call sign
+            (the standard APRS-IS formula), unless one is given.
+  GMRS      (WRXX123, or the older KAB1234) only on a radio modem, never on the internet service (an amateur network).
+            The call sign is too long for an AX.25 address, so the address is made from it: its first six characters
+            and its last digit as the SSID (WRXX12-3). Every text ends with "de <call sign>", is at most 40
+            characters, goes out no more often than once in thirty seconds, and nothing is acknowledged
+            automatically. MeshFu cannot see or set the radio's frequency or power: keeping those within the GMRS
+            rules is the license holder's part.
+With sending on, messages go to one station (a direct conversation) and are acknowledged as APRS does; nothing else
+is ever transmitted: no beacons, no position. Settings saved before 0.9 (transmit, licensed, a gmrs block) are still
+read: a call sign in them is used, the old switches are not needed.
 
 What is read: positions (plain, compressed and Mic-E, with objects and items), messages and their acknowledgements,
 bulletins, and telemetry values. Anything else is logged by its type and otherwise left alone.
@@ -31,9 +33,37 @@ LINE = re.compile(r"^([A-Z0-9-]{1,9})>([A-Z0-9-]{1,9})((?:,[A-Za-z0-9*-]{1,10})*
 PLAIN = re.compile(r"^(\d{2})([\d ]{2}\.[\d ]{2})([NS])(.)(\d{3})([\d ]{2}\.[\d ]{2})([EW])(.)")
 ALT = re.compile(r"/A=(-?\d{6})")
 GMRS_CALL = re.compile(r"^(?:[A-Z]{4}\d{3}|[A-Z]{3}\d{4})$")       # WRXX123, or the older KAB1234
+# an amateur call sign: a prefix of one to three characters, a digit, then a suffix ending in a letter; at most six
+# characters, with an optional SSID 0-15 (W1AW, KC1ABC, 2E0ABC, VK2ABC-7)
+HAM_CALL = re.compile(r"^(?=[A-Z0-9]{3,6}(?:-|$))[A-Z0-9]{1,3}\d[A-Z0-9]{0,2}[A-Z](?:-(?:1[0-5]|[0-9]))?$")
+PLACEHOLDERS = {"N0CALL", "NOCALL", "MYCALL"}
 GMRS_TEXT, GMRS_GAP_S = 40, 30
 TOCALL = "APZMFU"                               # APZ: software not yet registered with the APRS tocall list
 FEND, FESC, TFEND, TFESC = 0xC0, 0xDB, 0xDC, 0xDD
+
+
+def call_kind(call):
+    """'ham', 'gmrs' or '' (not a call sign that can send)."""
+    call = str(call or "").strip().upper()
+    if call.split("-")[0] in PLACEHOLDERS:
+        return ""
+    return "gmrs" if GMRS_CALL.match(call) else "ham" if HAM_CALL.match(call) else ""
+
+
+def is_passcode(call):
+    """The APRS-IS passcode of a call sign (the public formula every APRS client uses)."""
+    base = str(call).strip().upper().split("-")[0]
+    h = 0x73E2
+    for i in range(0, len(base), 2):
+        h ^= ord(base[i]) << 8
+        if i + 1 < len(base):
+            h ^= ord(base[i + 1])
+    return str(h & 0x7FFF)
+
+
+def gmrs_address(call):
+    """WRXX123 -> WRXX12-3: the GMRS call sign in the six characters and SSID an AX.25 address has."""
+    return "%s-%s" % (call[:6], call[6])
 
 
 def parse_conn(conn):
@@ -226,30 +256,22 @@ class AprsDriver(Driver):
     def start(self):
         self.kind, self.host, self.port = parse_conn(self.conn)
         o = self.options
-        self.call = str(o.get("call") or "").strip().upper()
-        if self.call and not CALL.match(self.call):
-            raise RadioError("That is not a call sign APRS accepts (for example N0CALL-7).")
-        self.passcode = str(o.get("passcode") or "-1").strip()
+        g = o.get("gmrs") if isinstance(o.get("gmrs"), dict) else {}          # settings saved before 0.9
+        call = str(o.get("call") or g.get("call") or "").strip().upper()
+        kind = call_kind(call)
+        if call and not kind:
+            raise RadioError("That is not an amateur call sign (such as W1AW or W1AW-7) or a GMRS call sign (such as WRXX123).")
+        if kind == "gmrs" and self.kind != "kiss":
+            raise RadioError("A GMRS call sign works only with a radio modem. The APRS internet service is an amateur radio network.")
+        self.gmrs, self.gmrs_call = kind == "gmrs", call if kind == "gmrs" else ""
+        self.call = gmrs_address(call) if self.gmrs else call
+        self.passcode = str(o.get("passcode") or "").strip() or (is_passcode(call) if kind == "ham" else "-1")
         self.filter = re.sub(r"[^A-Za-z0-9/.\- *]", "", str(o.get("filter") or ""))[:200]
         self.path = [p for p in str(o.get("path") or "WIDE1-1,WIDE2-1").upper().split(",") if CALL.match(p)][:4]
-        # sending takes all of: a call sign, the person's statement that they hold an amateur radio license, the switch, and (on the internet service) a passcode
-        self.sending = bool(o.get("transmit")) and bool(o.get("licensed")) and bool(self.call) and (self.kind == "kiss" or self.passcode not in ("", "-1"))
-        g = o.get("gmrs") if isinstance(o.get("gmrs"), dict) else {}
-        self.gmrs_call, station = str(g.get("call") or "").strip().upper(), str(g.get("station") or "").strip().upper()
-        self.gmrs = False
-        if g.get("transmit") or self.gmrs_call:
-            if self.gmrs_call and not GMRS_CALL.match(self.gmrs_call):
-                raise RadioError("That is not a GMRS call sign (four letters and three digits, such as WRXX123).")
-            if g.get("transmit"):
-                if self.kind != "kiss":
-                    raise RadioError("GMRS sending is only for a radio modem. The APRS internet service is an amateur radio network.")
-                if self.sending:
-                    raise RadioError("This radio has both the amateur and the GMRS sending steps switched on. Choose one.")
-                if not re.fullmatch(r"[A-Z0-9]{1,6}", station):
-                    raise RadioError("Give a station name of up to six letters and digits; it stands in the address in place of the GMRS call sign, which is too long for it.")
-                self.gmrs = bool(self.gmrs_call) and bool(g.get("licensed"))
+        # a valid call sign is what switches sending on
+        self.sending = bool(kind)
         if self.gmrs:
-            self.call, self.sending, self.max_text, self._last_tx = station, True, GMRS_TEXT, 0.0
+            self.max_text, self._last_tx = GMRS_TEXT, 0.0
         self.capabilities = ("channels", "direct") if self.gmrs else ("channels", "direct", "acks") if self.sending else ("receive_only", "channels")
         self.me = {"id": self.call or "aprs-listener", "name": ("%s (%s, GMRS)" % (self.call, self.gmrs_call)) if self.gmrs else self.call or "APRS listener"}
         self.alive, self.sock, self._n, self._lock = True, None, int(time.time()) % 900, threading.Lock()
@@ -334,8 +356,7 @@ class AprsDriver(Driver):
 
     def send_text(self, text, channel=0, peer=None, reply_to=None, emoji=False):
         if not self.sending:
-            raise RadioError("This APRS source is receive-only. Sending is a separate step: amateur (your call sign%s, your statement that you hold a license, the sending switch) or, on a radio modem, GMRS."
-                             % (" and APRS-IS passcode" if getattr(self, "kind", "") == "is" else ""))
+            raise RadioError("This APRS radio is receive-only. Give it your call sign (amateur, or GMRS on a radio modem) to send.")
         if emoji:
             raise RadioError("APRS does not support reactions.")
         peer = str(peer or "").strip().upper()

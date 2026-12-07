@@ -34,7 +34,7 @@ CONDITIONS = [
      "terms": "Reticulum License", "home": "https://github.com/markqvist/Reticulum/blob/master/LICENSE",
      "text": "Their license is not the GPL and adds two conditions of use, quoted in full: \u201cThe Software shall not be used in any kind of system which includes amongst its functions the ability to purposefully do harm to human beings.\u201d "
              "and \u201cThe Software shall not be used, directly or indirectly, in the creation of an artificial intelligence, machine learning or language model training dataset, including but not limited to any use that contributes to the training or development of such a model or algorithm.\u201d "
-             "Whoever installs or uses the Reticulum part accepts those conditions from its author. They do not apply to the rest of MeshFu."},
+             "Whoever installs or uses the Reticulum module accepts those conditions from its author. They do not apply to the rest of MeshFu."},
 ]
 
 
@@ -56,7 +56,7 @@ FETCHED = [
     {"name": "BRouter", "what": "The route engine MeshFu is pointed at.", "terms": "MIT", "home": "https://github.com/abrensch/brouter"},
     {"name": "FreeTAKServer", "what": "Installed by the TAK installer, on request, as its makers' container image.", "terms": "Eclipse Public License 2.0", "home": "https://github.com/FreeTAKTeam/FreeTakServer"},
     {"name": "OpenTAKServer", "what": "Installed by the TAK installer, on request, from its makers' container project and released program.", "terms": "GNU General Public License, version 3", "home": "https://github.com/brian7704/OpenTAKServer"},
-    {"name": "TAK Server", "what": "Built by the TAK installer from a release file the person obtains from the TAK Product Center themselves.", "terms": "Its makers' terms, accepted by the person at tak.gov", "home": "https://tak.gov/"},
+    {"name": "TAK Server", "what": "Built by the TAK installer from a release file the user obtains from the TAK Product Center.", "terms": "Its makers' terms, accepted by the user at tak.gov", "home": "https://tak.gov/"},
     {"name": "Mumble server", "what": "Installed by the Voice plugin, on request, as its makers' container image.", "terms": "BSD 3-Clause", "home": "https://www.mumble.info/"},
     {"name": "MediaMTX", "what": "Installed by the Video relay plugin, on request, as its makers' container image.", "terms": "MIT", "home": "https://github.com/bluenviron/mediamtx"},
     {"name": "Argos Translate models", "what": "Translation models, fetched on request with \"meshfu translate fetch\".", "terms": "Each model's own terms (most are MIT or CC0)", "home": "https://www.argosopentech.com/argospm/index/"},
@@ -128,7 +128,7 @@ def notices():
            "MeshFu is free software under the %s. Its full text is at the end of this file." % LICENSE_NAME,
            "MeshFu comes with no warranty, to the extent the law allows.", "",
            "It is built with the software listed below, each under its own license, and uses the data credited after that.", ""]
-    out += ["Conditions of use that come with a part", "-" * 39, ""]
+    out += ["Conditions of use that come with a module", "-" * 41, ""]
     for c in CONDITIONS:
         out += ["%s (%s). %s %s" % (c["name"], c["terms"], c["applies"], c["text"]), ""]
     for title, rows in (("In the server (Python packages)", server_parts(True)), ("In the page (JavaScript packages)", page_parts(True))):

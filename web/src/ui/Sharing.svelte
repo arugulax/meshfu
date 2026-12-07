@@ -12,7 +12,7 @@
     meshtastic: 'The radio broadcasts the position it holds. Each channel has its own precision.',
     meshcore: 'The radio includes the position it holds in its adverts.',
     'meshtastic-mqtt': 'Nothing is published as a position on its own. Messages you send go to the broker unless the connection is receive-only.',
-    reticulum: 'No position is sent over Reticulum.', meshcom: 'Receive only: nothing is sent.', adsb: 'Receive only: nothing is sent.', ais: 'Receive only: nothing is sent.', demo: 'A simulated radio.',
+    reticulum: 'No position is sent over Reticulum.', meshcom: 'No position is sent over MeshCom.', adsb: 'Receive only: nothing is sent.', ais: 'Receive only: nothing is sent.', demo: 'A simulated radio.',
   }
   const canHold = (r: any) => ['meshtastic', 'meshcore', 'demo'].includes(r.protocol)
   let busy = $state('')

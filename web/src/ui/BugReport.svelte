@@ -1,11 +1,12 @@
 <script lang="ts">
-  // Report a bug (services/bugs.py): the person's words plus a log dump, kept on the server; nothing is sent anywhere.
+  // Report a bug (services/bugs.py): the user's words plus a log dump, kept on the server, with a Markdown document to paste into a
+  // GitHub issue. Nothing is sent anywhere by MeshFu.
   import { app, attempt, say } from '../lib/state.svelte'
   import { api } from '../lib/api'
   import { prefs, dateText, timeText } from '../lib/prefs.svelte'
   import { trouble } from '../lib/bug'
 
-  let what = $state(''), steps = $state(''), expected = $state(''), hide = $state(true), busy = $state(false), made: any = $state(null), list: any = $state(null)
+  let what = $state(''), steps = $state(''), expected = $state(''), hide = $state(true), busy = $state(false), made: any = $state(null), list: any = $state(null), issue: any = $state(null), copied = $state(false)
   const admin = $derived(app.me.role === 'admin')
   const load = async () => { list = (await api('/api/bugs').catch(() => null)) || list }
   load()
@@ -18,10 +19,15 @@
     e.preventDefault(); busy = true
     const out = await attempt(() => api('/api/bugs', 'POST', { what, steps, expected, hide_addresses: hide, page: page() }))
     busy = false
-    if (out) { made = out; say('Report saved.'); load() }
+    if (out) { made = out; say('Report saved.'); load(); showIssue(out.id) }
   }
   const stamp = (t: number) => { const x = new Date(t * 1000); return dateText(x) + ' ' + timeText(x) }
   const close = () => (app.showBug = false)
+  async function showIssue(id: string) { copied = false; issue = await attempt(() => api(`/api/bugs/${id}/issue`)); if (issue) issue.id = id }
+  async function copyIssue() {
+    try { await navigator.clipboard.writeText(issue.markdown); copied = true }
+    catch { const t = document.getElementById('bi') as HTMLTextAreaElement | null; t?.select(); say('Press Ctrl+C (or ⌘C) to copy the selected text.') }
+  }
 </script>
 
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape') close() }} />
@@ -41,15 +47,26 @@
       </form>
     {:else}
       <p><strong>Report <span translate="no">{made.id}</span> is saved.</strong></p>
-      <p class="small">1. <a class="button" href={`/api/bugs/${made.id}.zip`} download>Download the report</a> ({Math.max(1, Math.round(made.bytes / 1024))} KB) and read it: removal of secrets is by pattern and can miss things, and the log can name radios, nodes and people.</p>
-      {#if admin}<p class="small">2. Send it to whoever is helping you. For the MeshFu project: <a href={made.issues} target="_blank" rel="noopener noreferrer">open an issue</a> (needs the internet and an account there) and attach the file.</p>
-      {:else}<p class="small">2. Tell the administrator of this MeshFu: they find it under Settings, About, and can pass it on.</p>{/if}
+      {#if !admin}<p class="small">The administrator of this MeshFu finds it under Settings, About. To post it yourself, use the document below.</p>{/if}
       <div class="row"><button onclick={() => { made = null; what = steps = expected = '' }}>Another report</button><button class="primary" onclick={close}>Done</button></div>
+    {/if}
+    {#if issue}
+      <h3 style="margin-top:1em">For a GitHub issue</h3>
+      <p class="small">Read it first: secrets are removed by pattern, which can miss things, and the log can name radios, nodes and people.</p>
+      <textarea id="bi" readonly rows="12" class="mono" value={issue.markdown}></textarea>
+      <div class="row wrap">
+        <button class="primary" onclick={copyIssue}>{copied ? 'Copied' : 'Copy for GitHub'}</button>
+        <a class="button" href={`/api/bugs/${issue.id}.md`} download>Download .md</a>
+        <a class="button" href={issue.url} target="_blank" rel="noopener noreferrer">Open a new issue</a>
+        <a class="button" href={`/api/bugs/${issue.id}.zip`} download>Full report (.zip)</a>
+      </div>
+      <p class="small soft">Open a new issue fills in the title; paste the copied text as the description. It needs the internet and a GitHub account. The .zip has the whole log and can be attached to the issue.</p>
     {/if}
     {#if list?.reports.length}
       <h3 style="margin-top:1em">{admin ? 'Reports on this server' : 'Your reports'}</h3>
       {#each list.reports as r (r.id)}
         <div class="row line small"><div class="grow"><span translate="no">{r.title}</span><div class="soft">{stamp(r.t)}{admin ? ' · ' + r.by : ''} · {Math.max(1, Math.round(r.bytes / 1024))} KB</div></div>
+          <button onclick={() => showIssue(r.id)}>For GitHub</button>
           <a class="button" href={`/api/bugs/${r.id}.zip`} download>Download</a>
           {#if admin}<button class="danger" onclick={async () => { if (confirm('Delete this report?')) list = (await attempt(() => api('/api/bugs/' + r.id, 'DELETE'))) ? await api('/api/bugs') : list }}>Delete</button>{/if}</div>
       {/each}
@@ -63,5 +80,7 @@
   .box { width: min(38em, 100%); max-height: 92vh; overflow-y: auto; }
   form { display: flex; flex-direction: column; gap: 0.25em; } form label { margin-top: 0.4em; }
   .pick { color: var(--ink); } .pick input { width: auto; }
+  textarea.mono { font-family: ui-monospace, monospace; font-size: 0.8em; width: 100%; }
+  .wrap { flex-wrap: wrap; gap: 0.4em; }
   .line { padding: 0.35em 0; border-bottom: 1px solid var(--line); } .line button, .line a { padding: 0.15em 0.6em; }
 </style>

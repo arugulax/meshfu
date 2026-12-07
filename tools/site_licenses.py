@@ -24,14 +24,14 @@ sys.stdout.write("""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MeshFu licenses, notices and credits</title>
-<meta name="description" content="The open-source software MeshFu is built from, with versions and licenses, conditions of use for some parts, and credits for map and other data.">
+<meta name="description" content="The open-source software MeshFu is built from, with versions and licenses, conditions of use for some modules, and credits for map and other data.">
 <link rel="canonical" href="https://meshfu.com/licenses.html">
 <meta name="robots" content="index, follow">
 <meta name="theme-color" content="#0f1820">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="MeshFu">
 <meta property="og:title" content="MeshFu licenses, notices and credits">
-<meta property="og:description" content="The open-source software MeshFu is built from, with versions and licenses, conditions of use for some parts, and credits for map and other data.">
+<meta property="og:description" content="The open-source software MeshFu is built from, with versions and licenses, conditions of use for some modules, and credits for map and other data.">
 <meta property="og:url" content="https://meshfu.com/licenses.html">
 <meta property="og:image" content="https://meshfu.com/img/og-meshfu.png">
 <meta property="og:image:width" content="1200">
@@ -40,7 +40,7 @@ sys.stdout.write("""<!DOCTYPE html>
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="MeshFu licenses, notices and credits">
-<meta name="twitter:description" content="The open-source software MeshFu is built from, with versions and licenses, conditions of use for some parts, and credits for map and other data.">
+<meta name="twitter:description" content="The open-source software MeshFu is built from, with versions and licenses, conditions of use for some modules, and credits for map and other data.">
 <meta name="twitter:image" content="https://meshfu.com/img/og-meshfu.png">
 <link rel="apple-touch-icon" href="img/apple-touch-icon.png">
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
@@ -64,7 +64,7 @@ sys.stdout.write("""<!DOCTYPE html>
 </div></section>
 <section id="conditions"><div class="wrap">
   <div class="kicker">Read this first</div>
-  <h2>Conditions of use that come with a part</h2>
+  <h2>Conditions of use that come with a module</h2>
   <div class="plain">%s</div>
 </div></section>
 <section id="server"><div class="wrap">

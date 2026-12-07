@@ -65,7 +65,6 @@
           <tr><td>Meshtastic</td><td>meshtasticd</td><td>Meshtastic's network interface, one port per stick</td></tr>
           <tr><td>MeshCore</td><td>openHop, as a companion radio</td><td>MeshCore's companion interface, one port per stick</td></tr>
           <tr><td>Reticulum <span class="exp">Experimental</span></td><td>The LoRaHAM daemon and Reticulum's rnsd</td><td>A Reticulum network link</td></tr>
-          <tr><td>GPS (optional)</td><td>gpsd and chrony</td><td>Position for MeshFu, and time for the Pi when there is no internet</td></tr>
           <tr><td>Aircraft (optional)</td><td>An ADS-B decoder for a receiver dongle</td><td>MeshFu's ADS-B feed. Included, not yet proven</td></tr>
         </tbody>
       </table>
@@ -81,8 +80,8 @@
     <div class="cols">
       <div><h3>Safe to pull the plug</h3><p>The system runs read-only, with logs in memory. What the radios need to keep, such as their keys and settings, is on its own small partition, written rarely.</p></div>
       <div><h3>Restarts itself</h3><p>Every radio program is restarted if it stops, and a hardware watchdog restarts a Pi that hangs.</p></div>
-      <div><h3>No default passwords</h3><p>Sign-in is by key only. The firewall drops everything except the radio ports, and those answer only the MeshFu server they were set up for.</p></div>
-      <div><h3>Set up from the card</h3><p>The first start reads one settings file from the card's boot partition: name, network, the MeshFu server's address, region. It needs no internet.</p></div>
+      <div><h3>No default passwords</h3><p>Sign-in is by SSH key only. The firewall drops everything except SSH and the radio ports, and those answer only your local network, or only your MeshFu server once its address is set.</p></div>
+      <div><h3>Set up from the card</h3><p>The first start reads your SSH key and an optional settings file from the card's boot partition: Wi-Fi, the MeshFu server's address, a time server. It needs no internet.</p></div>
       <div><h3>Nothing phones home</h3><p>No automatic updates and no checks to outside servers. A new version is a new image.</p></div>
       <div><h3>Can go dark</h3><p>One command stops every radio program on the Pi, and the rest of it stays up so the radios can be brought back.</p></div>
     </div>
@@ -95,7 +94,7 @@
     <h2>Version 0.5</h2>
     <div class="plain">
       <p>RadioHead has run on a Raspberry Pi with two USB LoRa sticks, and MeshFu has used it as a radio. It has been used by its makers only. Expect to read the instructions twice.</p>
-      <p>The source and a ready-made image are not published yet. They will be released at <span class="mono">github.com/arugulax/pi-radiohead</span>, with the license of every radio program the image carries.</p>
+      <p>The source and a ready-made image are not published yet. They will be released at <span class="mono">github.com/arugulax/meshfu-radiohead</span>, with the license of every radio program the image carries.</p>
       <p>Set each radio's region and power for where you are and for the antenna you use. Using the amateur bands needs a license.</p>
     </div>
   </div>
