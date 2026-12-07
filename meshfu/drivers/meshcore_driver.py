@@ -515,7 +515,7 @@ def sync_time(self):
 
 
 def flood_scope(self, scope=""):
-    """Limit which repeaters pass this radio's floods on, by a region name such as #vt; empty lifts the limit."""
+    """Limit which repeaters pass this radio's floods on, by a region name such as #valley; empty lifts the limit."""
     c = self._mc().commands
     self.ok(self.run(c.set_flood_scope(str(scope)) if scope else c.reset_flood_scope()), "setting the flood scope")
     return "Flood scope set to %s." % scope if scope else "Flood scope cleared."
