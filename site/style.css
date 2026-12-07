@@ -100,3 +100,7 @@ h3.sub { font-size: 1rem; margin-top: 2.2rem; }
 .hero.single { grid-template-columns: minmax(0, 1fr) auto; } .hero.single img { width: 9rem; height: 9rem; }
 @media (max-width: 760px) { .hero.single img { width: 5rem; height: 5rem; } }
 td.no { color: var(--soft); }
+
+/* the light/dark switch, put in the masthead by theme.js */
+.mode { font-family: var(--display); font-size: 0.78rem; letter-spacing: 0.06em; color: var(--night-ink); background: transparent; border: 1px solid #3a5066; border-radius: 4px; padding: 0.3rem 0.65rem; cursor: pointer; }
+.mode:hover { border-color: var(--night-ink); } .mode:focus-visible { outline: 3px solid var(--beacon); outline-offset: 2px; }

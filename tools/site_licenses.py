@@ -19,12 +19,13 @@ def credits(rows, credit=True):
 
 
 sys.stdout.write("""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MeshFu licenses and notices</title>
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<script src="theme.js"></script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
