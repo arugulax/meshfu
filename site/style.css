@@ -104,3 +104,7 @@ td.no { color: var(--soft); }
 /* the light/dark switch, put in the masthead by theme.js */
 .mode { font-family: var(--display); font-size: 0.78rem; letter-spacing: 0.06em; color: var(--night-ink); background: transparent; border: 1px solid #3a5066; border-radius: 4px; padding: 0.3rem 0.65rem; cursor: pointer; }
 .mode:hover { border-color: var(--night-ink); } .mode:focus-visible { outline: 3px solid var(--beacon); outline-offset: 2px; }
+
+/* each screenshot comes in the app's light and dark colors; the page shows the one matching its own */
+.shot img.dark { display: none; }
+:root[data-theme="dark"] .shot img.light { display: none; } :root[data-theme="dark"] .shot img.dark { display: block; }
