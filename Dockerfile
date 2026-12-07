@@ -1,6 +1,6 @@
 # MeshFu in a container. Build:  docker build -t meshfu .      Run: see compose.yaml and docs/CONTAINER.md
 # EXTRAS chooses the optional parts built in (pyproject.toml). The translation engine is large and left out unless asked for:
-#   docker build --build-arg EXTRAS="meshtastic,mqtt,meshcore,bluetooth,reticulum,ais,pictures,timezone,maps,games,notify,translate" -t meshfu .
+#   docker build --build-arg EXTRAS="meshtastic,mqtt,meshcore,bluetooth,reticulum,ais,pictures,timezone,maps,games,notify,handhelds,translate" -t meshfu .
 # Every kind of radio is built in. Only Meshtastic is switched on to begin with; an administrator switches on the others.
 
 # ---- the page
@@ -14,7 +14,7 @@ RUN node tools/page-licenses.mjs && npx vite build
 
 # ---- the server
 FROM python:3.13-slim
-ARG EXTRAS="meshtastic,mqtt,meshcore,bluetooth,reticulum,ais,pictures,timezone,maps,games,notify"
+ARG EXTRAS="meshtastic,mqtt,meshcore,bluetooth,reticulum,ais,pictures,timezone,maps,games,notify,handhelds"
 # what MeshFu calls on the host's behalf, each optional at run time: lp (paper printing), mmcli (SMS through the host's
 # ModemManager), bluetoothctl (pairing through the host's BlueZ), docker (TAK server management through a socket you choose to share)
 RUN apt-get update && apt-get install -y --no-install-recommends cups-client modemmanager bluez docker-cli ca-certificates tzdata \

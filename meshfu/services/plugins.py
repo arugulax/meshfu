@@ -110,6 +110,8 @@ BUILT = {
                    "about": "Rules that act by themselves: when a message arrives, a new node is heard, a node enters or leaves an area, or a battery runs low, then answer, send a message, raise an alert or notify you outside (e-mail, ntfy, Signal and many more through Apprise)"},
     "resources": {"name": "Resources", "icon": "\U0001f4ca", "needs": [], "on": True,
                   "about": "What MeshFu costs this machine: processor and memory of the server, of each radio, and of each TAK, voice and video server it manages, with the last half hour as a chart"},
+    "handhelds": {"name": "Handheld radios", "icon": "\U0001f4fb", "needs": [], "on": False,
+                  "about": "Channel lists for analog handhelds (Baofeng and the like) in CHIRP's CSV format: import, export and edit them, read a radio into a list, and write a list into a radio over its programming cable, through CHIRP"},
     "provision": {"name": "Provisioner", "icon": "\U0001f4e6", "needs": ["nodes", "send"], "on": True,
                   "about": "Get a device ready without typing into it: kits of channels, roles, a TAK server and maps, handed over as a printed sheet of QR codes or written straight into a connected radio. It does not flash firmware"},
     "tictactoe": {"name": "Tic-tac-toe", "icon": "\u2b55", "needs": ["messages", "send"], "on": False,

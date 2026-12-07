@@ -1295,7 +1295,7 @@ def create_app(cfg, host_options=None):
             hub.clients.discard(q)
 
     # ---- the server parts of the built-in plugins answer only while their plugin is switched on
-    PARTS = (("/api/route", "plan"), ("/api/print", "plan"), ("/api/exports", "plan"), ("/api/paper", "plan"), ("/api/weather", "weather"), ("/api/wardrive", "wardrive"), ("/api/stress", "stress"), ("/api/translate", "translate"), ("/api/telemetry", "telemetry"), ("/api/board", "board"), ("/api/provision", "provision"), ("/api/resources", "resources"), ("/api/automation", "automation"), ("/api/public", "public"), ("/api/games/tictactoe", "tictactoe"), ("/api/games/checkers", "checkers"), ("/api/games/chess", "chess"), ("/api/irc", "irc"), ("/api/feed", "feed"), ("/api/takadmin", "takadmin"), ("/api/otsadmin", "otsadmin"), ("/api/ftsadmin", "ftsadmin"), ("/api/voice", "voice"), ("/api/video", "video"), ("/api/takstress", "takstress"), ("/api/takserver", "takserver"), ("/api/coverage", "coverage"))
+    PARTS = (("/api/route", "plan"), ("/api/print", "plan"), ("/api/exports", "plan"), ("/api/paper", "plan"), ("/api/weather", "weather"), ("/api/wardrive", "wardrive"), ("/api/stress", "stress"), ("/api/translate", "translate"), ("/api/telemetry", "telemetry"), ("/api/board", "board"), ("/api/provision", "provision"), ("/api/resources", "resources"), ("/api/automation", "automation"), ("/api/public", "public"), ("/api/games/tictactoe", "tictactoe"), ("/api/games/checkers", "checkers"), ("/api/games/chess", "chess"), ("/api/irc", "irc"), ("/api/feed", "feed"), ("/api/takadmin", "takadmin"), ("/api/otsadmin", "otsadmin"), ("/api/ftsadmin", "ftsadmin"), ("/api/voice", "voice"), ("/api/video", "video"), ("/api/takstress", "takstress"), ("/api/takserver", "takserver"), ("/api/coverage", "coverage"), ("/api/handhelds", "handhelds"))
 
     @app.middleware("http")
     async def plugin_parts(request: Request, call_next):
@@ -2224,6 +2224,114 @@ def create_app(cfg, host_options=None):
     from ..services.takadmin import TakAdmin, TakAdminError
     takadmin = TakAdmin(store, cfg.data_dir, vault)
     app.state.takadmin = takadmin
+
+    # ---- the Handheld radios plugin (services/handhelds.py): CHIRP CSV channel lists, programmed into analog handhelds through CHIRP
+    from ..services.handhelds import Handhelds, HandheldError
+    handhelds = Handhelds(cfg.data_dir if cfg.db_path != ":memory:" else "")
+    app.state.handhelds = handhelds
+
+    def hh(fn, *a, **k):
+        try:
+            return fn(*a, **k)
+        except HandheldError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/handhelds")
+    def handhelds_view(who=viewer):
+        return {"available": handhelds.available(), "lists": hh(handhelds.lists) if handhelds.dir else [],
+                "backups": handhelds.backups() if who["role"] == "admin" else [], "job": handhelds.status(),
+                "drivers": handhelds.drivers() if who["role"] == "admin" else None}
+
+    @app.post("/api/handhelds/drivers/check")
+    def handhelds_drivers_check(who=admin):
+        return hh(handhelds.check_update)
+
+    @app.post("/api/handhelds/drivers/update")
+    def handhelds_drivers_update(who=admin):
+        store.audit(who["name"], "handheld radio drivers update", "")
+        return hh(handhelds.update_drivers)
+
+    @app.post("/api/handhelds/drivers/undo")
+    def handhelds_drivers_undo(who=admin):
+        store.audit(who["name"], "handheld radio drivers put back", "")
+        return hh(handhelds.undo_drivers)
+
+    @app.get("/api/handhelds/models")
+    def handhelds_models(who=operator):
+        return {"models": hh(handhelds.models)}
+
+    @app.get("/api/handhelds/library")
+    def handhelds_library(who=viewer):
+        return {"blocks": hh(handhelds.library)}
+
+    @app.post("/api/handhelds/library")
+    def handhelds_library_add(body: dict = Body(...), who=operator):
+        store.audit(who["name"], "handheld library block added", str(body.get("name")))
+        return {"blocks": hh(handhelds.add_block, str(body.get("list") or ""), body.get("name"), body.get("note"), who["name"])}
+
+    @app.delete("/api/handhelds/library/{bid}")
+    def handhelds_library_remove(bid: str, who=operator):
+        store.audit(who["name"], "handheld library block removed", bid)
+        return {"blocks": hh(handhelds.remove_block, bid)}
+
+    @app.get("/api/handhelds/job")
+    def handhelds_job(who=viewer):
+        return handhelds.status()
+
+    @app.get("/api/handhelds/lists/{lid}.csv")
+    def handhelds_list_csv(lid: str, who=viewer):
+        name, text = hh(handhelds.export_csv, lid)
+        safe = re.sub(r"[^A-Za-z0-9 ._-]", "", name).strip() or "channels"
+        return Response(text, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="%s.csv"' % safe})
+
+    @app.get("/api/handhelds/lists/{lid}")
+    def handhelds_list(lid: str, who=viewer):
+        return hh(handhelds.get, lid)
+
+    @app.post("/api/handhelds/lists")
+    def handhelds_new(body: dict = Body(...), who=viewer):
+        if body.get("csv") is not None:
+            out = hh(handhelds.import_csv, body.get("name"), str(body["csv"])[:2000000], who["name"])
+        else:
+            out = hh(handhelds.save, None, body.get("name"), body.get("rows") or [], who["name"])
+        store.audit(who["name"], "handheld list saved", out["name"])
+        return out
+
+    @app.put("/api/handhelds/lists/{lid}")
+    def handhelds_put(lid: str, body: dict = Body(...), who=viewer):
+        hh(handhelds.may_change, lid, who)
+        out = hh(handhelds.save, lid, body.get("name"), body.get("rows") or [], who["name"])
+        store.audit(who["name"], "handheld list saved", out["name"])
+        return out
+
+    @app.delete("/api/handhelds/lists/{lid}")
+    def handhelds_delete(lid: str, who=viewer):
+        hh(handhelds.may_change, lid, who)
+        store.audit(who["name"], "handheld list deleted", lid)
+        return {"lists": hh(handhelds.delete, lid)}
+
+    @app.post("/api/handhelds/order")
+    def handhelds_order(body: dict = Body(...), who=operator):
+        return {"lists": hh(handhelds.reorder, [str(x) for x in (body.get("ids") or [])][:500])}
+
+    @app.post("/api/handhelds/read")
+    def handhelds_read(body: dict = Body(...), who=admin):
+        store.audit(who["name"], "handheld radio read", str(body.get("model")))
+        return hh(handhelds.read, str(body.get("model") or ""), str(body.get("port") or ""), body.get("name"), who["name"])
+
+    @app.post("/api/handhelds/write")
+    def handhelds_write(body: dict = Body(...), who=admin):
+        store.audit(who["name"], "handheld radio written", "%s to %s" % (body.get("list"), body.get("model")))
+        return hh(handhelds.write, str(body.get("list") or ""), str(body.get("model") or ""), str(body.get("port") or ""), who["name"])
+
+    @app.post("/api/handhelds/restore")
+    def handhelds_restore(body: dict = Body(...), who=admin):
+        store.audit(who["name"], "handheld radio restored", str(body.get("backup")))
+        return hh(handhelds.restore, str(body.get("backup") or ""), str(body.get("port") or ""))
+
+    @app.get("/api/handhelds/backups/{name}")
+    def handhelds_backup(name: str, who=admin):
+        return FileResponse(hh(handhelds.backup_path, name), media_type="application/octet-stream", filename=name)
 
     # ---- the Provisioner plugin (services/provision.py): kits, sheets with QR codes, and writing a kit into a radio
     from ..services.provision import Provision, ProvisionError
